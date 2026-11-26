@@ -1,0 +1,17 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{db}/documents {
+    function staffOf(labId) {
+      return request.auth != null && request.auth.token.labId == labId
+        && request.auth.token.role in ['staff', 'supervisor', 'manager'];
+    }
+    match /labs/{labId} { allow read: if staffOf(labId); }
+    match /{col}/{id} {
+      allow read: if col in ['patients', 'reports', 'calls', 'actions', 'escalations', 'slots']
+        && staffOf(resource.data.labId);
+    }
+    match /calls/{id}/{sub}/{doc} {
+      allow read: if staffOf(get(/databases/$(db)/documents/calls/$(id)).data.labId);
+    }
+  }
+}

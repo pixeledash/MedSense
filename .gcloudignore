@@ -1,0 +1,11 @@
+.git
+.venv
+node_modules
+portal
+.superpowers
+docs
+seed/pdfs
+/*.md
+__pycache__
+.firebase
+.env

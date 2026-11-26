@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>MedSense call</title>
+    <style>
+      :root { color-scheme: light dark; font: 1.125rem/1.5 system-ui, sans-serif; }
+      body { max-width: 36rem; margin: 2rem auto; padding: 0 1rem; }
+      button { font: inherit; padding: 0.75rem 1.5rem; border: 2px solid; border-radius: 0.5rem; cursor: pointer; color: #fff; }
+      button[hidden] { display: none; }
+      #answer { background: #146c2e; border-color: #146c2e; }
+      #hangup { background: #b3261e; border-color: #b3261e; }
+      :focus-visible { outline: 3px solid CanvasText; outline-offset: 3px; }
+      #status { font-weight: 600; min-height: 1.5em; }
+      #captions p { margin: 0.5rem 0; }
+      #live { min-height: 1.5em; opacity: 0.75; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>MedSense call</h1>
+      <p>You will talk to an AI assistant from MedSense Demo Lab. Your browser will ask to use your microphone.</p>
+      <p id="status" role="status" aria-live="polite">Press Answer to start the call.</p>
+      <button id="answer" type="button">Answer</button>
+      <button id="hangup" type="button" hidden>Hang up</button>
+      <h2 id="captions-title">Captions</h2>
+      <div id="captions" role="log" aria-live="polite" aria-labelledby="captions-title"></div>
+      <!-- Words as they arrive. Hidden from screen readers, which get each finished line from the log above. -->
+      <p id="live" aria-hidden="true"></p>
+    </main>
+    <script type="module" src="/src/call/main.ts"></script>
+  </body>
+</html>

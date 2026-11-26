@@ -1,0 +1,23 @@
+[project]
+name = "medsense"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "fastapi",
+  "uvicorn[standard]",
+  "google-genai",
+  "google-adk",
+  "google-cloud-firestore",
+  "google-cloud-storage",
+  "google-cloud-bigquery",
+  "google-cloud-pubsub",
+  "google-cloud-tasks",
+  "google-cloud-aiplatform[adk,agent-engines]>=2.10.0",
+]
+
+[dependency-groups]
+dev = ["pytest", "httpx", "pytest-asyncio"]
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["shared", "infra", "services/call-agent", "services/report-parser", "services/action-agent", "services/portal-api"]

@@ -1,0 +1,8 @@
+.superpowers/
+.venv/
+node_modules/
+dist/
+__pycache__/
+.env
+.env.local
+.firebase/
