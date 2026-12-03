@@ -1,6 +1,20 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { registerHooks } from 'node:module'
 import test from 'node:test'
+import { JSDOM } from 'jsdom'
 import { Latency } from './latency.ts'
+
+// What Vite does for main.ts: extensionless imports, `?url` imports and import.meta.env.
+registerHooks({
+  resolve: (specifier, context, next) => next(specifier === './latency' ? './latency.ts' : specifier, context),
+  load(url, context, next) {
+    if (url.endsWith('?url')) return { format: 'module', source: `export default ${JSON.stringify(url)}`, shortCircuit: true }
+    const r = next(url, context)
+    if (!url.includes('/src/call/main.ts')) return r
+    return { ...r, source: String(r.source).replace('import.meta.env.VITE_CALL_WS_URL', "'wss://call.test/ws'") }
+  },
+})
 
 const loud = new Int16Array(512).fill(6000)
 const quiet = new Int16Array(512).fill(20)
@@ -191,6 +205,26 @@ test('the player reports a new turn that follows without a gap', async () => {
   assert.deepEqual(posted, [{ playing: true, turn: 0 }, { playing: true, turn: 1 }])
 })
 
+test('after end, the player says drained once the queued goodbye has played, and not before', async () => {
+  const { p, posted, quantum, send } = await player()
+  send(3, 200, 100)
+  p.port.onmessage({ data: 'end' })
+  quantum()
+  assert.deepEqual(posted, [{ playing: true, turn: 3 }]) // 72 samples still queued
+  quantum()
+  quantum()
+  assert.deepEqual(posted.slice(1), [{ playing: false }, { drained: true }])
+  quantum()
+  assert.equal(posted.length, 3)
+})
+
+test('end with nothing queued drains at the next quantum', async () => {
+  const { p, posted, quantum } = await player()
+  p.port.onmessage({ data: 'end' })
+  quantum()
+  assert.deepEqual(posted, [{ drained: true }])
+})
+
 test('the microphone sends 32 ms frames of PCM16 and clips', async () => {
   let Mic
   const posted = []
@@ -205,4 +239,120 @@ test('the microphone sends 32 ms frames of PCM16 and clips', async () => {
   assert.equal(posted.length, 1)
   assert.equal(posted[0].length, 512)
   assert.deepEqual([posted[0][0], posted[0][511]], [32767, -16383])
+})
+
+// ---- the page --------------------------------------------------------------------------------------
+const tick = () => new Promise((r) => setImmediate(r))
+
+/** call.html with main.ts loaded, over fake audio, microphone and WebSocket. */
+async function page({ hash = '#c=call_1&t=tok_SECRET', mic = async () => undefined } = {}) {
+  const dom = new JSDOM(readFileSync(new URL('../../call.html', import.meta.url), 'utf8'), {
+    url: `https://medsense.example/call.html${hash}`,
+  })
+  const f = { dom, sockets: [], nodes: {}, track: { stopped: false, stop() { this.stopped = true } }, timers: [] }
+  const doc = dom.window.document
+  Object.assign(globalThis, { document: doc, location: dom.window.location, history: dom.window.history })
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      mediaDevices: {
+        getUserMedia: async () => {
+          await mic()
+          return { getTracks: () => [f.track], getAudioTracks: () => [f.track] }
+        },
+      },
+    },
+  })
+  globalThis.AudioContext = class {
+    audioWorklet = { addModule: async () => {} }
+    destination = {}
+    createMediaStreamSource() {
+      return (f.source = { connect() {}, disconnect() { f.source.disconnected = true } })
+    }
+    close() {}
+  }
+  globalThis.AudioWorkletNode = class {
+    constructor(_, name) {
+      this.port = { posted: [], postMessage(m) { this.posted.push(m) } }
+      f.nodes[name] = this
+    }
+    connect() {}
+  }
+  globalThis.WebSocket = class {
+    static OPEN = 1
+    readyState = 1
+    sent = []
+    constructor(url) {
+      this.url = url
+      f.sockets.push(this)
+    }
+    send(m) { this.sent.push(m) }
+    close() { this.closed = true }
+  }
+  await import(`./main.ts?${Math.random()}`)
+  const $ = (id) => doc.getElementById(id)
+  f.status = () => $('status').textContent
+  f.answerShown = () => !$('answer').hidden
+  f.answer = async () => {
+    $('answer').click()
+    for (let i = 0; i < 5; i++) await tick()
+    return f.sockets.at(-1)
+  }
+  return f
+}
+
+test('the token leaves the address bar and history as soon as the page reads it', async () => {
+  const f = await page()
+  assert.equal(f.dom.window.location.href, 'https://medsense.example/call.html')
+  assert.equal(f.dom.window.history.length, 1)
+  const ws = await f.answer()
+  ws.onopen()
+  assert.deepEqual(JSON.parse(ws.sent[0]), { type: 'join', callId: 'call_1', token: 'tok_SECRET' })
+})
+
+test('an incomplete link connects nowhere', async () => {
+  const f = await page({ hash: '#c=call_1' })
+  assert.equal(await f.answer(), undefined)
+  assert.match(f.status(), /incomplete/)
+})
+
+test('ended stops the microphone at once, lets the goodbye play, then the call is over for good', async () => {
+  const f = await page()
+  const timer = globalThis.setTimeout
+  globalThis.setTimeout = (fn) => f.timers.push(fn)
+  try {
+    const ws = await f.answer()
+    ws.onopen()
+    ws.onmessage({ data: JSON.stringify({ type: 'ended', reason: 'agent_ended' }) })
+    assert.equal(f.track.stopped, true) // the browser's microphone light goes off now, not after the goodbye
+    assert.equal(f.source.disconnected, true)
+    assert.deepEqual(f.nodes.player.port.posted, ['end'])
+    ws.onclose({ code: 1000 })
+    assert.equal(f.status(), 'Connected. The assistant will speak first.') // still playing the goodbye
+    f.nodes.player.port.onmessage({ data: { drained: true } })
+    assert.equal(f.status(), 'The call has ended. Thank you.')
+    assert.equal(f.answerShown(), false)
+  } finally {
+    globalThis.setTimeout = timer
+  }
+})
+
+test('a refused or dropped call does not offer Answer again; a server error before the call does', async () => {
+  for (const [code, again] of [[4403, false], [4409, false], [4410, false], [1006, false], [1011, true]]) {
+    const f = await page()
+    const ws = await f.answer()
+    ws.onopen()
+    ws.onclose({ code })
+    assert.equal(f.answerShown(), again, `code ${code}`)
+  }
+})
+
+test('hanging up ends the call for good once it has joined, but a refused microphone can try again', async () => {
+  let f = await page()
+  ;(await f.answer()).onopen()
+  f.dom.window.document.getElementById('hangup').click()
+  assert.equal(f.answerShown(), false)
+  f = await page({ mic: async () => { throw Object.assign(new Error('no'), { name: 'NotAllowedError' }) } })
+  assert.equal(await f.answer(), undefined)
+  assert.equal(f.answerShown(), true)
 })

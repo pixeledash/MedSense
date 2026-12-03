@@ -1,26 +1,18 @@
-import asyncio
 import json
-import time
 
 import call_agent
 import pytest
-from fastapi.testclient import TestClient
-from google.genai import types
 from starlette.websockets import WebSocketDisconnect
-
-KEY = "test-key"
-ORIGIN = "http://localhost:5173"
-c = TestClient(call_agent.app)
+from test_call_lifecycle import CALL, ORIGIN, TOKEN, call_doc, connect, env, join  # noqa: F401 (env is a fixture)
 
 
 @pytest.fixture(autouse=True)
-def calls(monkeypatch):
+def calls(env, monkeypatch):
     """run_call replaced by one that says it started, then echoes microphone frames. Returns the frames per call."""
-    monkeypatch.setenv("SPIKE_KEY", KEY)
     monkeypatch.setenv("ALLOWED_ORIGINS", f"{ORIGIN},https://medsense-hack.web.app")
     started = []
 
-    async def fake(channel, agent, on_event):
+    async def fake(channel, agent, on_event, *a):
         started.append([])
         await channel.send_event({"type": "started"})  # so a wrongly accepted join fails a test instead of hanging it
         async for pcm in channel.incoming():
@@ -30,10 +22,6 @@ def calls(monkeypatch):
 
     monkeypatch.setattr(call_agent, "run_call", fake)
     return started
-
-
-def connect(origin=ORIGIN):
-    return c.websocket_connect("/ws", headers={} if origin is None else {"origin": origin})
 
 
 def refused(send=None, data=None):
@@ -46,16 +34,12 @@ def refused(send=None, data=None):
     return e.value.code
 
 
-def join(key=KEY):
-    return {"type": "join", "key": key}
-
-
 def start(ws):
     ws.send_json(join())
     assert ws.receive_json() == {"type": "started"}
 
 
-def test_right_key_starts_one_call(calls):
+def test_right_token_starts_one_call(calls):
     with connect() as ws:
         start(ws)
         ws.send_bytes(b"\1\0")
@@ -69,36 +53,35 @@ def test_right_key_starts_one_call(calls):
 @pytest.mark.parametrize(
     "send,data",
     [
-        ("send_json", join("wrong")),
-        ("send_json", join("")),
-        ("send_json", join(None)),
-        ("send_json", join(7)),
-        ("send_json", join("कुंजी")),
-        ("send_json", {"type": "join"}),
-        ("send_json", {"type": "other", "key": KEY}),
-        ("send_json", [KEY]),
+        ("send_json", join(token="wrong")),
+        ("send_json", join(token="")),
+        ("send_json", join(token=None)),
+        ("send_json", join(token=7)),
+        ("send_json", join(token="कुंजी")),
+        ("send_json", join(token=[TOKEN])),
+        ("send_json", join(call_id="")),
+        ("send_json", join(call_id=None)),
+        ("send_json", join(call_id="calls/" + CALL)),
+        ("send_json", join(call_id="../" + CALL)),
+        ("send_json", join(call_id="x" * 129)),
+        ("send_json", {"type": "join", "callId": CALL}),
+        ("send_json", {"type": "join", "token": TOKEN}),
+        ("send_json", {**join(), "type": "other"}),
+        ("send_json", [CALL, TOKEN]),
         ("send_text", "not json"),
         ("send_text", "[" * 100_000),
         ("send_bytes", b"\1\0"),
     ],
 )
-def test_bad_first_message_closes_4403(calls, send, data):
+def test_bad_first_message_closes_4403(calls, env, send, data):
     assert refused(send, data) == 4403
-    assert calls == []
+    assert calls == [] and call_doc(env)["status"] == "ringing"
 
 
 def test_silent_client_closes_4403(calls, monkeypatch):
     assert call_agent.JOIN_TIMEOUT_S == 5
     monkeypatch.setattr(call_agent, "JOIN_TIMEOUT_S", 0.05)
     assert refused() == 4403
-    assert calls == []
-
-
-@pytest.mark.parametrize("key", [None, ""])
-def test_everyone_is_refused_when_spike_key_is_not_set(calls, monkeypatch, key):
-    monkeypatch.delenv("SPIKE_KEY") if key is None else monkeypatch.setenv("SPIKE_KEY", key)
-    assert refused("send_json", join("")) == 4403
-    assert refused("send_json", join()) == 4403
     assert calls == []
 
 
@@ -151,8 +134,8 @@ def test_latency_samples_are_logged_one_line_each_without_text(calls, capsys):
     out = capsys.readouterr().out
     lines = [json.loads(x) for x in out.splitlines() if '"latency"' in x]
     assert [(x["kind"], x["ms"]) for x in lines] == [("reply", 812), ("barge_in", 90)]
-    assert all(x["callId"] and x["model"] for x in lines)
-    assert "SECRET" not in out and KEY not in out
+    assert all(x["callId"] == CALL and x["model"] for x in lines)
+    assert "SECRET" not in out and TOKEN not in out
 
 
 def test_latency_messages_are_capped_per_call(calls, capsys):
@@ -167,7 +150,7 @@ def test_latency_messages_are_capped_per_call(calls, capsys):
 
 
 def test_channel_close_sends_ended(monkeypatch):
-    async def fake(channel, agent, on_event):
+    async def fake(channel, agent, on_event, *a):
         await channel.clear_audio()
         await channel.close("time_limit")
         return "time_limit"
@@ -182,9 +165,16 @@ def test_channel_close_sends_ended(monkeypatch):
     assert e.value.code == 1000
 
 
-def test_spike_agent():
-    tool = call_agent.agent.tools[0]
-    assert tool.name == "lab_hours" and tool.behavior is types.Behavior.BLOCKING
-    t = time.monotonic()
-    out = asyncio.run(call_agent.lab_hours())
-    assert time.monotonic() - t >= 1.5 and out["status"] == "ok" and out["hours"]
+def test_call_started_logs_model_and_vad(calls, capsys, monkeypatch, env):
+    for want in (400, None):
+        monkeypatch.setattr(call_agent, "VAD_SILENCE_MS", want)
+        env.db.collection("calls").document(CALL).update({"status": "ringing"})
+        with connect() as ws:
+            start(ws)
+        line = next(json.loads(x) for x in capsys.readouterr().out.splitlines() if '"call_started"' in x)
+        assert (line["model"], line["vadSilenceMs"], line["callId"]) == (call_agent.MODEL, want, CALL)
+
+
+def test_spike_key_and_spike_tool_are_gone():
+    assert not hasattr(call_agent, "lab_hours") and not hasattr(call_agent, "INSTRUCTION")
+    assert "SPIKE_KEY" not in open(call_agent.__file__).read()

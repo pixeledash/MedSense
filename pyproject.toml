@@ -12,12 +12,18 @@ dependencies = [
   "google-cloud-bigquery",
   "google-cloud-pubsub",
   "google-cloud-tasks",
+  "pypdf[image]>=7.1.1",
   "google-cloud-aiplatform[adk,agent-engines]>=2.10.0",
 ]
 
 [dependency-groups]
 dev = ["pytest", "httpx", "pytest-asyncio"]
+seed = [
+    "fpdf2>=2.9.0",
+    "pillow>=13.0.0",
+    "pypdf[image]>=7.1.1",
+]
 
 [tool.pytest.ini_options]
 asyncio_default_fixture_loop_scope = "function"
-pythonpath = ["shared", "infra", "services/call-agent", "services/report-parser", "services/action-agent", "services/portal-api"]
+pythonpath = [".", "shared", "infra", "services/call-agent", "services/report-parser", "services/action-agent", "services/portal-api"]

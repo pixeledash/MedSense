@@ -11,13 +11,29 @@ const live = $('live')
 
 const ENDED: Record<string, string> = {
   time_limit: 'The call reached its 8 minute limit and ended.',
-  agent_ended: 'The call has ended.',
-  error: 'Something went wrong on our side. Press Answer to try again.',
+  agent_ended: 'The call has ended. Thank you.',
+  error: 'Something went wrong on our side, and the call has ended.',
 }
+// Close codes from the server when it refuses the link.
+const REFUSED: Record<number, string> = {
+  4403: 'This link was not accepted. Open the full link from your message, including the part after #.',
+  4409: 'This link has already been used, or the call is not open right now. Please contact your lab.',
+  4410: 'This link has expired. Please contact your lab.',
+  1011: 'Something went wrong on our side. Press Answer to try again.',
+}
+// The one-time link: call.html#c=<call id>&t=<token>. A fragment is never sent to a server.
+const link = new URLSearchParams(location.hash.slice(1))
+const callId = link.get('c')
+const token = link.get('t')
+history.replaceState(null, '', location.pathname + location.search) // the token stays in memory only
 
 let stop = () => {}
 
 async function start() {
+  if (!callId || !token) {
+    status.textContent = 'This link is incomplete. Open the full link from your message, including the part after #.'
+    return
+  }
   // Contexts are made inside the click, so the browser allows sound.
   const micCtx = new AudioContext({ sampleRate: 16000 })
   const playCtx = new AudioContext({ sampleRate: 24000 })
@@ -25,22 +41,26 @@ async function start() {
   let source: MediaStreamAudioSourceNode
   let ws: WebSocket | undefined
   let finished = false
+  let ending = '' // set when the server ends the call: the goodbye already received still plays
+  let joined = false // once the join is sent, the link is spent: Answer is not offered again
 
-  function finish(message: string) {
+  const stopMic = () => stream?.getTracks().forEach((t) => t.stop())
+
+  function finish(message: string, again = !joined) {
     if (finished) return
     finished = true
-    stream?.getTracks().forEach((t) => t.stop())
+    stopMic()
     void micCtx.close()
     void playCtx.close()
     ws?.close()
     live.textContent = ''
     status.textContent = message
     hangup.hidden = true
-    answer.hidden = false
-    answer.focus()
+    answer.hidden = !again
+    ;(again ? answer : status).focus()
   }
 
-  stop = () => finish('You hung up. Press Answer to call again.')
+  stop = () => finish('You hung up, and the call has ended.')
   answer.hidden = true
   hangup.hidden = false
   hangup.focus()
@@ -52,7 +72,8 @@ async function start() {
       audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
     })
     if (finished) return stream.getTracks().forEach((t) => t.stop()) // hung up while the prompt was open
-    stream.getAudioTracks()[0].onended = () => finish('The microphone was disconnected. Press Answer to call again.')
+    stream.getAudioTracks()[0].onended = () =>
+      finish(`The microphone was disconnected${joined ? ', and the call has ended.' : '. Press Answer to call again.'}`)
     // shortcut: a 16 kHz context fed by a microphone needs Chrome, Edge or Safari; resample in the worklet if another
     // browser must work.
     source = micCtx.createMediaStreamSource(stream)
@@ -80,7 +101,8 @@ async function start() {
   socket.binaryType = 'arraybuffer'
 
   socket.onopen = () => {
-    socket.send(JSON.stringify({ type: 'join', key: location.hash.slice(1) }))
+    socket.send(JSON.stringify({ type: 'join', callId, token }))
+    joined = true
     const latency = new Latency(performance.now(), (kind, ms) => socket.send(JSON.stringify({ type: 'latency', kind, ms })))
     let turn = 0 // turn_complete events so far; tags each audio chunk
 
@@ -91,7 +113,8 @@ async function start() {
     source.connect(mic) // only now, so no stale audio is sent
     status.textContent = 'Connected. The assistant will speak first.'
 
-    player.port.onmessage = ({ data }: MessageEvent<{ playing: boolean; turn: number }>) => {
+    player.port.onmessage = ({ data }: MessageEvent<{ playing?: boolean; turn: number; drained?: boolean }>) => {
+      if (data.drained) return finish(ending)
       const now = performance.now()
       if (!data.playing) return latency.silent(now)
       if (status.textContent !== 'In call') status.textContent = 'In call'
@@ -106,16 +129,20 @@ async function start() {
         player.port.postMessage('clear')
       } else if (e.type === 'turn_complete') turn++
       else if (e.type === 'caption') caption(e)
-      else if (e.type === 'ended') finish(ENDED[e.reason] ?? 'The call has ended.')
+      else if (e.type === 'ended') {
+        ending = ENDED[e.reason] ?? 'The call has ended.'
+        stopMic() // the call is over: the microphone goes off now, not after the goodbye
+        source.disconnect()
+        player.port.postMessage('end') // finish once the player has played what it holds
+        setTimeout(() => finish(ending), 30_000) // in case it never says so
+      }
     }
   }
 
-  socket.onclose = ({ code }) =>
-    finish(
-      code === 4403
-        ? 'This link was not accepted. Check that you opened the full link, including the part after #.'
-        : 'The connection dropped. Press Answer to call again.',
-    )
+  socket.onclose = ({ code }) => {
+    // 1011: the server failed before the call started, so the link still works.
+    if (!ending) finish(REFUSED[code] ?? 'The connection dropped, and the call has ended.', code === 1011)
+  }
 }
 
 function caption({ who, text, final }: { who: 'agent' | 'patient'; text: string; final: boolean }) {

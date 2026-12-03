@@ -1,0 +1,14 @@
+{
+  "_note": "USD per 1M tokens, standard paid tier. null = no official figure found; cost per call then reports None. Never estimate.",
+  "source": "https://aistudio.google.com/docs/pricing",
+  "read_on": "2026-12-03",
+  "models": {
+    "gemini-3.8-live": {"input_text": 0.75, "input_audio": 3.00, "output_text": 4.50, "output_audio": 12.00},
+    "gemini-3.5-flash-lite": {"input_text": 0.30, "input_audio": 0.30, "output_text": 2.50, "output_audio": null,
+      "note": "output_audio is N/A on the page; input audio is priced the same as text"},
+    "gemini-4-hydrogen": {"input_text": 1.50, "input_audio": null, "output_text": 7.50, "output_audio": null,
+      "note": "page lists text only; audio not listed"}
+  },
+  "manual_call_minutes": null,
+  "manual_call_minutes_note": "ASSUMPTION: minutes a staff member spends on one manual follow-up call. null until the user gives a lab-interview figure; staff minutes saved is None while null. Label as an assumption wherever shown."
+}

@@ -17,14 +17,27 @@ AGENT = Agent(name="t", model="gemini-3.8-live", instruction="t")
 class FakeChannel:
     call_id = "c1"
 
-    def __init__(self, frames=(), drop=False, fail_send=False, block_send=False, block_close=False):
-        self.frames, self.drop, self.fail_send = frames, drop, fail_send
+    def __init__(self, frames=(), drop=False, fail_send=False, block_send=False, block_close=False, later=(), mid=()):
+        self.frames, self.drop, self.fail_send, self.later, self.mid = frames, drop, fail_send, later, mid
         self.block_send, self.block_close = block_send, block_close
         self.log, self.events, self.closed = [], [], []
 
     async def incoming(self):
         for f in self.frames:
             yield f
+        if self.mid:  # frames sent after the first event, before any agent audio
+            while not self.events:
+                await asyncio.sleep(0)
+            for f in self.mid:
+                if isinstance(f, float):  # a pause in the caller's stream
+                    await asyncio.sleep(f)
+                    continue
+                yield f
+        if self.later:  # frames sent once the agent's first audio has gone out
+            while not self.log:
+                await asyncio.sleep(0)
+            for f in self.later:
+                yield f
         if not self.drop:
             await asyncio.Event().wait()
 
@@ -59,8 +72,9 @@ def interrupted():
     return Event(author="t", interrupted=True)
 
 
-async def drive(events, ch=None, hang=False, error=None, seen=None, on_event=lambda e: None):
-    """Runs run_call with the ADK stream replaced by `events`. Returns the channel; the end reason is ch.closed[0]."""
+async def drive(events, ch=None, hang=False, error=None, seen=None, on_event=lambda e: None, **kw):
+    """Runs run_call with the ADK stream replaced by `events`. Returns the channel; the end reason is ch.closed[0].
+    A callable in `events` is called when the stream reaches it."""
     ch = ch or FakeChannel()
     live_closed = []
 
@@ -69,6 +83,12 @@ async def drive(events, ch=None, hang=False, error=None, seen=None, on_event=lam
             seen.update(kw)
         try:
             for e in events:
+                if isinstance(e, float):  # a pause in the model's stream
+                    await asyncio.sleep(e)
+                    continue
+                if callable(e):
+                    e()
+                    continue
                 yield e
             if error:
                 raise error
@@ -79,7 +99,7 @@ async def drive(events, ch=None, hang=False, error=None, seen=None, on_event=lam
             live_closed.append(True)
 
     with patch.object(InMemoryRunner, "run_live", run_live):
-        reason = await asyncio.wait_for(run_call(ch, AGENT, on_event), 5)
+        reason = await asyncio.wait_for(run_call(ch, AGENT, on_event, **kw), 5)
     assert live_closed == [True]  # checked with no await since run_call returned: a Live session left open costs money
     assert ch.closed == [reason]
     return ch
@@ -152,7 +172,7 @@ def microphone_bytes(seen):
 async def test_audio_flood_is_dropped_beyond_a_small_burst(monkeypatch):
     seen = {}
     monkeypatch.setattr(call_session, "monotonic", lambda: 100.0)
-    await drive([], FakeChannel([bytes(1280)] * 1000, drop=True), hang=True, seen=seen)
+    await drive([audio(b"hi")], FakeChannel(later=[bytes(1280)] * 1000, drop=True), hang=True, seen=seen)
     assert microphone_bytes(seen) == call_session.BURST_BYTES == 64_000  # 2 s
 
 
@@ -160,21 +180,49 @@ async def test_audio_flood_is_dropped_beyond_a_small_burst(monkeypatch):
 async def test_real_time_audio_is_never_dropped(monkeypatch, seconds_per_frame):
     seen, clock = {}, iter(range(10**6))
     monkeypatch.setattr(call_session, "monotonic", lambda: next(clock) * seconds_per_frame)
-    await drive([], FakeChannel([bytes(1280)] * 2000, drop=True), hang=True, seen=seen)
+    await drive([audio(b"hi")], FakeChannel(later=[bytes(1280)] * 2000, drop=True), hang=True, seen=seen)
     assert microphone_bytes(seen) == 2000 * 1280
 
 
 async def test_budget_refills_with_time_but_not_beyond_the_burst(monkeypatch):
     seen, times = {}, iter([0.0] + [0.0] * 60 + [1.0] * 60 + [1000.0] * 60)
     monkeypatch.setattr(call_session, "monotonic", lambda: next(times))
-    await drive([], FakeChannel([bytes(1280)] * 180, drop=True), hang=True, seen=seen)
+    await drive([audio(b"hi")], FakeChannel(later=[bytes(1280)] * 180, drop=True), hang=True, seen=seen)
     # 50 frames of burst, then 1 s at 35,200 bytes/s is 27 frames, then a long silence refills only the burst
     assert microphone_bytes(seen) == (50 + 27 + 50) * 1280
 
 
+async def test_caller_audio_waits_for_the_greeting():  # a "hello?" at join would make the model wait for the caller
+    seen = {}
+    said = Event(author="t", output_transcription=types.Transcription(text="Hello", finished=False))
+    ch = FakeChannel([b"\7\0"], mid=[b"\6\0"], later=[b"\1\0"], drop=True)
+    await drive([said, 0.05, audio(b"hi")], ch, hang=True, seen=seen)
+    q = seen["live_request_queue"]._queue
+    assert [r.blob.data for r in (q.get_nowait() for _ in range(q.qsize())) if r.blob] == [b"\1\0"]
+
+
+SAID = Event(author="t", output_transcription=types.Transcription(text="Hello", finished=True))
+TOOL = content(types.Part(function_call=types.FunctionCall(id="1", name="lab_hours", args={})))
+
+
+@pytest.mark.parametrize("first,hold", [
+    ([Event(author="t", turn_complete=True)], None),  # the first turn ends with no audio
+    ([SAID, Event(author="t", turn_complete=True)], None),  # captions only, then the turn ends
+    ([interrupted()], None),  # interrupted before any audio
+    ([TOOL], 0.05),  # a tool that never returns: only the timer from join releases it
+], ids=["turn_complete", "captions", "interrupted", "timer"])
+async def test_caller_is_heard_when_the_first_turn_has_no_audio(monkeypatch, first, hold):
+    assert call_session.GREETING_HOLD_S == 3
+    if hold:
+        monkeypatch.setattr(call_session, "GREETING_HOLD_S", hold)
+    seen, early = {}, [bytes(1280)] * 5 if hold else []  # with the timer, these come before it runs out
+    await drive(first, FakeChannel(mid=[*early, 0.1, *[bytes(1280)] * 10], drop=True), hang=True, seen=seen)
+    assert microphone_bytes(seen) == 10 * 1280
+
+
 async def test_opening_turn_is_sent_before_microphone_audio():
     seen = {}
-    await drive([], FakeChannel([b"\1\0", b"\2\0"], drop=True), hang=True, seen=seen)
+    await drive([audio(b"hi")], FakeChannel(later=[b"\1\0", b"\2\0"], drop=True), hang=True, seen=seen)
     sent = [await seen["live_request_queue"].get() for _ in range(3)]
     assert OPENING == "The patient has just joined. Begin with step 1."
     assert [p.text for p in sent[0].content.parts] == [OPENING]  # single part: ADK sends it as realtime text
@@ -184,14 +232,25 @@ async def test_opening_turn_is_sent_before_microphone_audio():
     ]
 
 
-async def test_run_config():
+async def test_run_config(monkeypatch):
+    monkeypatch.setattr(call_session, "VAD_SILENCE_MS", None)
     seen = {}
     await drive([], seen=seen)
     cfg = seen["run_config"]
+    assert cfg.realtime_input_config is None  # the model's own end-of-speech default
     assert cfg.response_modalities == [types.Modality.AUDIO]
     assert cfg.input_audio_transcription and cfg.output_audio_transcription
     assert cfg.session_resumption and cfg.context_window_compression.sliding_window
     assert cfg.proactivity is None and cfg.enable_affective_dialog is None and cfg.save_live_blob is False
+    assert cfg.tool_thread_pool_config is not None  # sync tools (Firestore) would otherwise stall the audio
+    assert cfg.tool_thread_pool_config.max_workers == 32  # one pool serves every call on the instance
+
+
+async def test_vad_silence_setting(monkeypatch):
+    monkeypatch.setattr(call_session, "VAD_SILENCE_MS", 500)  # read from the environment once, at import
+    seen = {}
+    await drive([], seen=seen)
+    assert seen["run_config"].realtime_input_config.automatic_activity_detection.silence_duration_ms == 500
 
 
 async def test_captions_tools_and_turn_end_become_events():
@@ -210,3 +269,37 @@ async def test_captions_tools_and_turn_end_become_events():
         {"type": "turn_complete"},
     ]
     assert all_events == stream
+
+
+async def test_caller_audio_hook_sees_exactly_what_the_model_hears(monkeypatch):
+    seen, heard = {}, []
+    monkeypatch.setattr(call_session, "monotonic", lambda: 100.0)
+    ch = FakeChannel([b"\7\0"], later=[b"\1\0"] + [bytes(1280)] * 60, drop=True)
+    await drive([audio(b"hi")], ch, hang=True, seen=seen, on_caller_audio=heard.append)
+    q = seen["live_request_queue"]._queue
+    assert heard == [r.blob.data for r in (q.get_nowait() for _ in range(q.qsize())) if r.blob]
+    assert heard[0] == b"\1\0" and len(heard) == 50  # not the frame held back for the greeting, not the flood
+
+
+async def test_must_end_waits_for_the_end_of_the_turn():
+    end = []
+    stream = [audio(b"a"), lambda: end.append(True), 0.2, audio(b"bye"), 0.2, audio(b"bye2"),
+              Event(author="t", turn_complete=True), audio(b"late")]
+    t = asyncio.get_running_loop().time()
+    ch = await drive(stream, hang=True, must_end=lambda: bool(end))
+    assert ch.log == [("audio", b"a"), ("audio", b"bye"), ("audio", b"bye2")]  # the goodbye is whole
+    assert ch.closed == ["agent_ended"] and asyncio.get_running_loop().time() - t < 2
+
+
+async def test_a_turn_end_before_must_end_does_not_end_the_call():
+    ch = await drive([Event(author="t", turn_complete=True), audio(b"a")], FakeChannel(drop=True), hang=True,
+                     must_end=lambda: False)
+    assert ch.closed == ["disconnected"] and ch.log == [("audio", b"a")]
+
+
+async def test_must_end_closes_after_the_goodbye_limit(monkeypatch):
+    assert call_session.GOODBYE_S == 20
+    monkeypatch.setattr(call_session, "GOODBYE_S", 0.2)
+    end = []
+    ch = await drive([audio(b"a"), lambda: end.append(True), audio(b"bye")], hang=True, must_end=lambda: bool(end))
+    assert ch.closed == ["agent_ended"] and ch.log == [("audio", b"a"), ("audio", b"bye")]

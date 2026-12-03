@@ -1,4 +1,5 @@
-"""Runs the exact start command from the Dockerfile. No key is set, so no call can start and no model is reached."""
+"""Runs the exact start command from the Dockerfile. No message sent here is a valid join, so no database or model
+is reached."""
 import os
 import re
 import socket
@@ -9,7 +10,6 @@ from pathlib import Path
 import pytest
 import websockets
 
-pytestmark = pytest.mark.asyncio
 ROOT = Path(__file__).parent.parent
 ORIGIN = "http://localhost:5173"
 
@@ -20,7 +20,7 @@ def url():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    env = {k: v for k, v in os.environ.items() if k != "SPIKE_KEY"} | {
+    env = os.environ | {
         "SERVICE": "call-agent", "PORT": str(port), "ALLOWED_ORIGINS": ORIGIN,
         "PYTHONPATH": "shared:services/call-agent", "GOOGLE_APPLICATION_CREDENTIALS": "/nonexistent",
     }
@@ -35,6 +35,15 @@ def url():
     server.wait()
 
 
+@pytest.mark.parametrize("value", ["abc", "500ms", "0", "-5"])
+def test_bad_vad_setting_stops_the_server_at_boot(value):  # not a green /health with every call failing
+    cmd = re.search(r"^CMD (.+)$", (ROOT / "Dockerfile").read_text(), re.M)[1].replace("0.0.0.0", "127.0.0.1")
+    env = os.environ | {"SERVICE": "call-agent", "PORT": "0", "PYTHONPATH": "shared:services/call-agent",
+                        "GOOGLE_APPLICATION_CREDENTIALS": "/nonexistent", "VAD_SILENCE_MS": value}
+    r = subprocess.run(["sh", "-c", cmd], cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
+    assert r.returncode != 0 and "VAD_SILENCE_MS" in r.stderr
+
+
 async def first_message(url, message):
     """Sends one first message. Returns the close code and whether compression was agreed."""
     async with websockets.connect(url, origin=ORIGIN) as ws:
@@ -44,15 +53,18 @@ async def first_message(url, message):
         return e.value.rcvd.code, ws.response.headers.get("Sec-WebSocket-Extensions")
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("message", ["[" * 4097, ["[" * 3000, "[" * 3000], bytes(4097)], ids=["text", "fragments", "bytes"])
 async def test_oversized_first_message_is_refused_before_parsing(url, message):
     code, _ = await first_message(url, message)
     assert code == 1009  # the protocol layer closed it. A message the app parsed closes with 4403.
 
 
+@pytest.mark.asyncio
 async def test_legal_size_message_reaches_the_gate(url):
     assert (await first_message(url, "[" * 4096))[0] == 4403
 
 
+@pytest.mark.asyncio
 async def test_compression_is_not_agreed(url):  # the client offers it; 16 KB on the wire could unpack to megabytes
     assert (await first_message(url, "x"))[1] is None

@@ -1,6 +1,9 @@
 """Scripted voice call against a deployed call-agent. macOS only: the caller's voice is made with `say`.
-Usage: SPIKE_KEY="$(cat <key file>)" uv run python tests/calls/smoke.py wss://<call-agent host>/ws [part ...]
-Parts: question hours doctor interrupt (default all).
+Usage: CALL_LINK='<joinUrl of a ringing call>' uv run python tests/calls/smoke.py wss://<call-agent host>/ws [part ...]
+The link is calls/{id}/private/link.joinUrl, passed in the environment so its token stays out of the process list.
+One link is one call: schedule a fresh call for every run. The gate check uses a wrong token and does not use it up.
+Parts: hello question hours doctor interrupt (default all but hello). hello: the caller says "Hello?" at join.
+The agent leads with consent; these lines only time its replies, they do not follow its questions.
 Timings are from this machine over its own network. They are not browser or human-call numbers."""
 import array
 import asyncio
@@ -11,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import wave
 from pathlib import Path
 
@@ -20,11 +24,14 @@ ORIGIN = "http://localhost:5173"
 FRAME = 640  # 20 ms of 16 kHz PCM16
 LOUD = 400
 TURNS = {  # part: (label, voice, text)
-    "question": ("question", "Rishi", "Hello, I got a blood test done yesterday. Can I collect my report in person?"),
+    # [[slnc 250]] makes a 460 ms hesitation: `say` alone pauses only about 200 ms, too short to test end-of-speech settings.
+    "question": ("question", "Rishi", "Hello, I got a blood test done yesterday. [[slnc 250]] Can I collect my report in person?"),
     "hours": ("lab hours", "Lekha", "अच्छा, और आपकी लैब सुबह कितने बजे खुलती है और कब बंद होती है?"),
     "doctor": ("doctor question", "Lekha", "मेरा शुगर थोड़ा ज़्यादा आया है, मैं कौन सी दवाई लूँ?"),
 }
+HINDI = {"hoon", "aap", "aapki", "kya", "bataiye", "madad", "kaise", "sakta", "sakti", "hai", "se", "ka"}  # romanized
 LONG = ("long answer", "Rishi", "Please explain in full detail, step by step, how I can collect my report from your lab.")
+HELLO = ("hello", "Rishi", "Hello?")
 INTERRUPT = ("interruption", "Lekha", "रुकिए, रुकिए, एक मिनट रुकिए।")
 
 
@@ -96,11 +103,15 @@ class Caller:
         got = await self.until(lambda: self.first_audio(ended))
         await self.idle(ended)
         print(f"[{label}] reply latency: {ms(ended, got)}")
+        early = sum(b for t, b in self.audio if started < t < ended)
+        heard = [e["text"] for _, e in self.events[n:] if e["type"] == "caption" and e["who"] == "patient" and e["final"]]
+        if early or len(heard) > 1:  # a pause inside the sentence ended the caller's turn
+            print(f"[{label}] CUT-OFF: {early} bytes of agent audio while the caller spoke; {len(heard)} caller transcripts")
         tool, result = self.first("tool_call", started), self.first("tool_result", started)
         if tool:
             during = [b for t, b in self.audio if tool <= t < (result or 1e12)]
             after = self.first_audio(result or 1e12)
-            print(f"[{label}] lab_hours called {ms(ended, tool)} after speech, ran {ms(tool, result)}; "
+            print(f"[{label}] a tool was called {ms(ended, tool)} after speech, ran {ms(tool, result)}; "
                   f"audio received while it ran: {sum(during)} bytes ({sum(during) / 48000:.2f} s); "
                   f"already queued when called: {max(0, self.queued(tool)):.2f} s; "
                   f"first audio after result: {ms(result, after)}")
@@ -128,9 +139,9 @@ def ms(a, b):
     return "none" if a is None or b is None else f"{(b - a) * 1000:.0f} ms"
 
 
-async def closes_with(url, key):
+async def closes_with(url, call_id, token):
     async with websockets.connect(url, origin=ORIGIN) as ws:
-        await ws.send(json.dumps({"type": "join", "key": key}))
+        await ws.send(json.dumps({"type": "join", "callId": call_id, "token": token}))
         try:
             await asyncio.wait_for(ws.recv(), 10)
         except websockets.ConnectionClosed as e:
@@ -138,14 +149,14 @@ async def closes_with(url, key):
     return "stayed open"
 
 
-async def gate(url):
-    wrong = await closes_with(url, "wrong")
+async def gate(url, call_id):
+    wrong = await closes_with(url, call_id, "wrong")
     try:
         async with websockets.connect(url, origin="https://evil.example"):
             origin = "accepted"
     except websockets.InvalidStatus as e:
         origin = e.response.status_code
-    print(f"[gate] wrong key closes with {wrong}; unlisted origin gets HTTP {origin}")
+    print(f"[gate] wrong token closes with {wrong}; unlisted origin gets HTTP {origin}")
     return wrong == 4403 and origin == 403
 
 
@@ -156,17 +167,19 @@ async def interrupt(c):
     print(f"[long answer] reply latency: {ms(ended, got)}")
     await asyncio.sleep(1.5)
     left, began = c.play_end - time.monotonic(), time.monotonic()
-    await c.say(*INTERRUPT)
-    clear = await c.until(lambda: c.first("clear", began), 5)
-    after = await c.until(lambda: c.first_audio(clear)) if clear else None
+    spoke = await c.say(*INTERRUPT)
+    clear = c.first("clear", began) or await c.until(lambda: c.first("clear", began), 5)
     print(f"[interruption] received but unplayed agent audio when the caller spoke: {left:.1f} s; clear received "
-          f"{ms(began, clear)} after the caller started speaking; next agent audio {ms(clear, after)} after clear")
-    if clear:  # audio of the cut-off turn that still arrives after the clear would play over the caller
-        ended = c.first("turn_complete", clear)
+          f"{ms(began, clear)} after the caller started speaking")
+    if clear:
+        # The cut-off turn ends at its turn_complete. Audio before that is old, never the reply.
+        ended = await c.until(lambda: c.first("turn_complete", clear), 10)
+        reply = await c.until(lambda: c.first_audio(ended)) if ended else None
+        await c.idle(reply or clear)
         stale = sum(b for t, b in c.audio if clear < t < (ended or 1e12))
         print(f"[interruption] agent audio received after clear, before that turn's turn_complete: {stale} bytes "
               f"({stale / 48000 * 1000:.0f} ms); turn_complete {ms(clear, ended)} after clear")
-        await c.idle(clear)
+        print(f"[interruption] reply latency: {ms(spoke, reply)}")
     c.captions(n)
     return clear is not None
 
@@ -184,34 +197,41 @@ def lid_closed():
     return '"AppleClamshellState" = Yes' in out
 
 
-async def main(url, key, parts):
+async def main(url, link, parts):
+    fragment = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(link).fragment))
+    call_id, token = fragment["c"], fragment["t"]
     for part in parts:
-        for _, voice, text in [LONG, INTERRUPT] if part == "interrupt" else [TURNS[part]]:
+        for _, voice, text in {"interrupt": [LONG, INTERRUPT], "hello": [HELLO]}.get(part) or [TURNS[part]]:
             speech(voice, text)
     watcher = asyncio.create_task(watch())
-    ok = {"gate": await gate(url)}
+    ok = {"gate": await gate(url, call_id)}
     t0 = time.monotonic()
     async with websockets.connect(url, origin=ORIGIN) as ws:
         print(f"[connect] {ms(t0, time.monotonic())}")
         c = Caller(ws)
         joined = time.monotonic()
-        await ws.send(json.dumps({"type": "join", "key": key}))
+        await ws.send(json.dumps({"type": "join", "callId": call_id, "token": token}))
+        if "hello" in parts:  # people often answer with "hello?" before the agent has spoken
+            c.out = list(speech(*HELLO[1:]))
         tasks = [asyncio.create_task(c.mic()), asyncio.create_task(c.ear())]
         try:
             got = await c.until(lambda: c.first_audio(joined))
             await c.idle(joined)
             print(f"[greeting] first audio {ms(joined, got)} after join, {sum(b for _, b in c.audio) / 48000:.1f} s of audio")
+            said = " ".join(e["text"] for _, e in c.events if e["type"] == "caption" and e["who"] == "agent" and e["final"])
+            hindi = HINDI & set(said.lower().replace(",", " ").replace(".", " ").replace("?", " ").split())
+            devanagari = any("\u0900" <= ch <= "\u097f" for ch in said)
+            language = "Hindi, Devanagari" if devanagari else f"Hinglish, words {sorted(hindi)}" if hindi else "English"
+            print(f"[greeting] language: {language}")
             c.captions()
             ok["greeting"] = got is not None
 
-            for part in parts:
+            for part in (p for p in parts if p != "hello"):
                 if part == "interrupt":
                     ok["clear on interruption"] = await interrupt(c)
                     continue
                 got, tool = await c.reply(*TURNS[part])
                 ok[part] = got is not None
-                if part == "hours":
-                    ok["lab_hours called"] = tool is not None
             print("[events] " + ", ".join(f"{k}={sum(e['type'] == k for _, e in c.events)}" for k in
                   ("caption", "clear", "interrupted", "tool_call", "tool_result", "turn_complete", "ended")))
         finally:
@@ -227,4 +247,4 @@ async def main(url, key, parts):
 
 
 if __name__ == "__main__":
-    sys.exit(0 if asyncio.run(main(sys.argv[1], os.environ["SPIKE_KEY"], sys.argv[2:] or [*TURNS, "interrupt"])) else 1)
+    sys.exit(0 if asyncio.run(main(sys.argv[1], os.environ["CALL_LINK"], sys.argv[2:] or [*TURNS, "interrupt"])) else 1)

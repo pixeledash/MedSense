@@ -1,19 +1,31 @@
+"""Call Agent: the patient's one-time link joins a ringing call, which runs once and is reported once."""
 import asyncio
+import functools
 import hmac
 import json
+import math
 import os
+import re
 import time
-import uuid
 from collections.abc import AsyncIterator
 from contextlib import suppress
+from datetime import datetime, timezone
+from types import SimpleNamespace
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from google.adk.agents import Agent
-from google.adk.tools.function_tool import FunctionTool
+from google.adk.events.event import Event
+from google.cloud import firestore
 from google.genai import types
 
-from call_session import run_call
+from call_session import CLOSE_TIMEOUT_S, VAD_SILENCE_MS, run_call
+from call_tools import CallContext, make_call_tools
 from channel import ChannelClosed
+from medsense.enums import LANGUAGES, CallStatus
+from medsense.events import log_event
+from medsense.store import _NEXT
+from prompt import build_prompt
+from recorder import Recorder
 
 # No /docs or /openapi.json: the service is public. "/healthz" is reserved by Cloud Run's frontend, so use /health.
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -23,50 +35,62 @@ JOIN_TIMEOUT_S = 5
 MAX_FRAME_BYTES = 1280  # 40 ms of 16 kHz mono PCM16
 MAX_LATENCY_MESSAGES = 200  # per call
 LATENCY_KINDS = {"greeting", "reply", "barge_in"}
-INSTRUCTION = """You are an AI voice assistant from MedSense Demo Lab. You are not a doctor.
-Speak Hinglish: mirror how much Hindi and English the caller mixes. Use short, everyday sentences and
-ask one question at a time.
-1. Say you are an AI assistant from MedSense Demo Lab and ask how you can help.
-2. Answer the caller. Call lab_hours when they ask about timings and use only what it returns.
-Give no medical information: for any medical question, say their doctor will explain it."""
+CALL_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")  # a document id, never a path
+# Close codes the call page explains. Unknown call and wrong token share one, so a guess learns nothing.
+REFUSED, USED, EXPIRED, BROKEN = 4403, 4409, 4410, 1011
+MODALITIES = {types.MediaModality.TEXT: "text", types.MediaModality.AUDIO: "audio"}
+TOKEN_KINDS = ("input_text", "input_audio", "output_text", "output_audio")
 
 
-async def lab_hours() -> dict:
-    """Returns the lab's opening hours."""
-    await asyncio.sleep(1.5)  # long enough to hear whether the model waits for the result
-    return {"status": "ok", "hours": "Monday to Saturday, 7 am to 8 pm. Closed on Sunday."}
+# ---- real integrations; tests replace the attributes of `deps` ----
+@functools.cache
+def _db():
+    return firestore.Client(project=os.environ["PROJECT_ID"])
 
 
-hours_tool = FunctionTool(lab_hours)
-hours_tool.behavior = types.Behavior.BLOCKING
-agent = Agent(name="call_agent", model=MODEL, instruction=INSTRUCTION, tools=[hours_tool])
+def _put(path, body, content_type):
+    from google.cloud import storage
+    storage.Client(project=os.environ["PROJECT_ID"]).bucket(os.environ["BUCKET"]).blob(path).upload_from_string(
+        body, content_type=content_type)
+
+
+def _publish(call_id):
+    from google.cloud import pubsub_v1
+    p = pubsub_v1.PublisherClient()
+    p.publish(p.topic_path(os.environ["PROJECT_ID"], os.environ["TOPIC"]),
+              json.dumps({"callId": call_id}).encode()).result(timeout=10)
+
+
+deps = SimpleNamespace(db=_db, put=_put, publish=_publish)
 
 
 def log(message: str, **fields) -> None:
-    # Cloud Run turns a JSON line on stdout into one structured log entry.
+    # Cloud Run turns a JSON line on stdout into one structured log entry. Ids and counts only: never a token,
+    # a name, a value or anything said in the call.
     print(json.dumps({"severity": "INFO", "message": message, **fields}), flush=True)
 
 
-def log_latency(call_id: str, text: str) -> None:
+def latency_sample(text: str) -> tuple[str, int] | None:
     with suppress(ValueError, KeyError, TypeError, RecursionError):
         m = json.loads(text)
         kind, ms = m["kind"], m["ms"]
         if m["type"] == "latency" and kind in LATENCY_KINDS and type(ms) in (int, float) and 0 <= ms <= 60_000:
-            log("latency", callId=call_id, model=MODEL, kind=kind, ms=round(ms))
+            return kind, round(ms)
 
 
 class BrowserChannel:
     """CallChannel over the call page's WebSocket: binary frames are audio, text frames are JSON events."""
 
     def __init__(self, ws: WebSocket, call_id: str):
-        self.ws, self.call_id, self.latency_messages = ws, call_id, 0
+        self.ws, self.call_id, self.latency_messages, self.latency = ws, call_id, 0, []
 
     async def incoming(self) -> AsyncIterator[bytes]:
         while (m := await self.ws.receive())["type"] != "websocket.disconnect":
             if text := m.get("text"):
                 self.latency_messages += 1
-                if self.latency_messages <= MAX_LATENCY_MESSAGES:
-                    log_latency(self.call_id, text)
+                if self.latency_messages <= MAX_LATENCY_MESSAGES and (sample := latency_sample(text)):
+                    log("latency", callId=self.call_id, model=MODEL, kind=sample[0], ms=sample[1])
+                    self.latency.append(sample)
             elif (pcm := m.get("bytes")) and len(pcm) <= MAX_FRAME_BYTES and len(pcm) % 2 == 0:
                 yield pcm
 
@@ -91,15 +115,136 @@ class BrowserChannel:
             await self._send(self.ws.close, 1000)
 
 
-async def joined(ws: WebSocket) -> bool:
-    key = os.environ.get("SPIKE_KEY", "")
+# ---- join -------------------------------------------------------------------------------------------
+@firestore.transactional
+def _answer(txn, ref) -> bool:
+    """ringing -> in_progress, once: a second join with the same link finds the call already in progress."""
+    snap = ref.get(transaction=txn)
+    if not snap.exists or snap.to_dict().get("status") != CallStatus.ringing:
+        return False
+    ts = firestore.SERVER_TIMESTAMP
+    txn.update(ref, {"status": CallStatus.in_progress.value, "startedAt": ts, "updatedAt": ts})
+    return True
+
+
+def _doc(db, collection, id):
+    return {**db.collection(collection).document(id).get().to_dict(), "id": id}  # a missing record raises
+
+
+def admit(db, call_id: str, token: str) -> tuple[CallContext, Agent] | int:
+    """Checks the one-time link and starts the call. Returns its context and agent, or the close code.
+    Everything that can fail on bad records runs before the call moves, so such a call stays ringing."""
+    ref = db.collection("calls").document(call_id)
+    want = ref.collection("private").document("link").get().to_dict() or {}
+    if not isinstance(want.get("token"), str) or not hmac.compare_digest(token.encode(), want["token"].encode()):
+        return REFUSED
+    expires = want.get("expiresAt")
+    if not isinstance(expires, datetime) or expires <= datetime.now(timezone.utc):
+        return EXPIRED
+    call = ref.get().to_dict() or {}
+    if call.get("status") != CallStatus.ringing:  # early, so a used link never loads the patient
+        return USED
+    patient = _doc(db, "patients", call["patientId"])
+    lang = patient.get("preferredLanguage")
+    ctx = CallContext(call_id, _doc(db, "labs", call["labId"]), patient, _doc(db, "reports", call["reportId"]),
+                      language=lang if lang in LANGUAGES else "en-hi", model=MODEL)
+    tools = make_call_tools(ctx, db)  # raises unless the call, report, patient and lab belong together
+    prompt = build_prompt(ctx)
+    # A provider, not a string: ADK would read braces in a lab name as session-state placeholders.
+    agent = Agent(name="call_agent", model=MODEL, instruction=lambda _: prompt, tools=tools)
+    return (ctx, agent) if _answer(db.transaction(), ref) else USED
+
+
+async def join(ws: WebSocket):
+    """Reads the first message. Returns (context, agent), or the close code."""
     try:
         m = json.loads(await asyncio.wait_for(ws.receive_text(), JOIN_TIMEOUT_S))
-        return m["type"] == "join" and key != "" and hmac.compare_digest(m["key"].encode(), key.encode())
+        call_id, token = m["callId"], m["token"]
+        valid = m["type"] == "join" and isinstance(token, str) and token and isinstance(call_id, str)
     except Exception:  # anything late, malformed or gone is a refusal
+        return REFUSED
+    if not valid or not CALL_ID.fullmatch(call_id):
+        return REFUSED
+    try:
+        started = await asyncio.to_thread(admit, deps.db(), call_id, token)
+    except Exception as e:  # records missing or not matching: the call stays ringing for the ring timeout
+        log("join_failed", callId=call_id, error=type(e).__name__)
+        return BROKEN
+    if isinstance(started, int):
+        log("join_refused", callId=call_id, code=started)
+    return started
+
+
+# ---- the end ----------------------------------------------------------------------------------------
+def _percentile(values, p):  # nearest rank
+    return sorted(values)[math.ceil(p / 100 * len(values)) - 1] if values else None
+
+
+def add_usage(usage: dict, event: Event) -> None:
+    """Token counts by direction and modality.
+    shortcut: adds up every usage message, taking each as one response's own count; check it against billing after
+    the first real calls."""
+    u = event.usage_metadata
+    for side, details in (("input", u and u.prompt_tokens_details), ("output", u and u.candidates_tokens_details)):
+        for d in details or []:
+            if (kind := MODALITIES.get(d.modality)) and d.token_count:
+                key = f"{side}_{kind}_tokens"
+                usage[key] = usage.get(key, 0) + d.token_count
+
+
+@firestore.transactional
+def _end(txn, ref, status: CallStatus, fields: dict) -> bool:
+    """in_progress -> status with the end fields, in one write. False, writing nothing, when someone else (the sweep)
+    has already ended the call: they publish it."""
+    snap = ref.get(transaction=txn)
+    if not snap.exists or snap.to_dict().get("status") != CallStatus.in_progress:
         return False
+    if status not in _NEXT[CallStatus.in_progress]:
+        raise ValueError(f"in_progress -> {status} is not allowed")
+    txn.update(ref, {"status": status.value, "updatedAt": firestore.SERVER_TIMESTAMP, **fields})
+    return True
 
 
+def finish(ctx: CallContext, reason: str, rec: Recorder, latency: list, usage: dict, seconds: int):
+    """Saves what consent allows, writes the end, then publishes call.ended once. Blocking: run it on a thread."""
+    db = deps.db()
+    ref = db.collection("calls").document(ctx.call_id)
+    # From the context, never from the event stream. An escalation always wins.
+    status = CallStatus.escalated if ctx.escalated else CallStatus(ctx.end_status or CallStatus.failed)
+    replies = [ms for kind, ms in latency if kind == "reply"]  # greeting and barge-in samples stay in the logs
+    # endedPublished false with the status: if this instance dies before the publish, the sweep publishes it.
+    fields = {"endedAt": firestore.SERVER_TIMESTAMP, "endedBy": "call-agent", "endReason": reason,
+              "consentGiven": ctx.consent is True, "identityVerified": ctx.verified, "latencyMs": replies,
+              "usage": usage, "endedPublished": False}
+    folder = f"calls/{ctx.call_id}/"
+    try:
+        for name, (body, kind) in rec.files().items():  # transcript.json first: the after-call agent needs it most
+            deps.put(folder + name, body, kind)
+            if name == "transcript.json":
+                fields["transcriptUri"] = f"gs://{os.environ['BUCKET']}/{folder}{name}"
+        if "transcriptUri" in fields:
+            fields["recordingUri"] = f"gs://{os.environ['BUCKET']}/{folder}"  # patient.wav and agent.wav
+    except Exception as e:
+        log("recording_not_saved", callId=ctx.call_id, error=type(e).__name__)
+    if not _end(db.transaction(), ref, status, fields):
+        log("call_already_ended", callId=ctx.call_id)
+        return
+    try:  # before the slow metric inserts, so the sweep has the shortest window to publish it too
+        deps.publish(ctx.call_id)
+    except Exception as e:  # endedPublished stays False for the sweep
+        log("publish_failed", callId=ctx.call_id, error=type(e).__name__)
+    else:
+        ref.update({"endedPublished": True})
+        log("call_reported", callId=ctx.call_id, status=status.value)
+    lab, report = ctx.lab["id"], ctx.report["id"]
+    log_event("call_ended", lab_id=lab, call_id=ctx.call_id, report_id=report, status=status.value,
+              duration_s=seconds, language=ctx.language, latency_p50_ms=_percentile(replies, 50),
+              latency_p95_ms=_percentile(replies, 95))
+    log_event("call_usage", lab_id=lab, call_id=ctx.call_id, model=MODEL,
+              **{f"{k}_tokens": usage.get(f"{k}_tokens") for k in TOKEN_KINDS})
+
+
+# ---- the WebSocket ------------------------------------------------------------------------------------
 @app.websocket("/ws")
 async def call(ws: WebSocket):
     origin = ws.headers.get("origin")
@@ -107,14 +252,33 @@ async def call(ws: WebSocket):
         await ws.close(4403)  # before accept, so the handshake itself fails
         return
     await ws.accept()
-    if not await joined(ws):
+    started = await join(ws)
+    if isinstance(started, int):
         with suppress(WebSocketDisconnect, RuntimeError):
-            await ws.close(4403)
+            await ws.close(started)
         return
-    call_id, start = uuid.uuid4().hex, time.monotonic()
-    log("call_started", callId=call_id, model=MODEL)
-    reason = await run_call(BrowserChannel(ws, call_id), agent, lambda event: None)
-    log("call_ended", callId=call_id, reason=reason, seconds=round(time.monotonic() - start))
+    ctx, agent = started
+    rec, usage = Recorder(lambda: ctx.consent is True), {}
+
+    def on_event(event: Event) -> None:
+        rec.event(event)
+        add_usage(usage, event)
+
+    channel, t0 = BrowserChannel(ws, ctx.call_id), time.monotonic()
+    log("call_started", callId=ctx.call_id, model=MODEL, vadSilenceMs=VAD_SILENCE_MS)
+    try:
+        reason = await run_call(channel, agent, on_event, rec.caller_audio, lambda: ctx.must_end)
+    except Exception as e:  # setup failed (runner, session): the call is in progress, so it still ends, once
+        log("call_failed", callId=ctx.call_id, error=type(e).__name__)
+        reason = "error"
+        with suppress(TimeoutError):
+            await asyncio.wait_for(channel.close(reason), CLOSE_TIMEOUT_S)
+    seconds = round(time.monotonic() - t0)
+    try:
+        await asyncio.to_thread(finish, ctx, reason, rec, channel.latency, usage, seconds)
+    except Exception as e:  # the call stays in progress, so the sweep fails and publishes it
+        log("finish_failed", callId=ctx.call_id, error=type(e).__name__)
+    log("call_ended", callId=ctx.call_id, reason=reason, seconds=seconds)
 
 
 @app.get("/health")

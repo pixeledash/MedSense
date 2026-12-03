@@ -1,0 +1,243 @@
+"""Call Agent tools. Every gate lives here, in code: the prompt only asks nicely.
+Tools are closures over a CallContext, so the model never supplies an id for a call, report, patient or lab."""
+import datetime
+import functools
+import threading
+from dataclasses import dataclass, field
+from zoneinfo import ZoneInfo
+
+from google.adk.tools.function_tool import FunctionTool
+from google.cloud.firestore_v1.base_query import FieldFilter
+from google.genai import types
+
+from medsense.actions import create_action, create_escalation, hold_slot
+from medsense.enums import LANGUAGES, ActionType
+from medsense.flags import test_code
+
+# Plain names the agent may say. Never the printed name, which a report (or an attacker) controls.
+DISPLAY = {
+    "HGB": "Haemoglobin", "PLT": "Platelets", "GLU_F": "Fasting blood sugar", "K": "Potassium", "NA": "Sodium",
+    "VIT_D": "Vitamin D", "CHOL": "Cholesterol", "TSH": "Thyroid test", "HBA1C": "Three month blood sugar",
+    "CREAT": "Creatinine", "WBC": "White blood cells",
+}
+_READY = "call_scheduled"  # the portal sets it when it schedules the call; a needs_review report gets there only after staff confirm it
+_SLOT_TYPES = {"book_retest", "home_collection"}
+_REASONS = {"asked_for_human", "distress", "emergency"}
+MAX_SLOTS = 5
+MAX_REASON = 200
+
+
+@dataclass
+class CallContext:
+    call_id: str
+    lab: dict
+    patient: dict
+    report: dict
+    consent: bool | None = None
+    verified: bool = False
+    attempts: int = 0
+    must_end: bool = False
+    language: str = "en-hi"
+    escalated: bool = False
+    ended: bool = False
+    end_status: str | None = None  # what end_call decided; the call is stored with it
+    offered: set = field(default_factory=set)  # slot ids list_slots returned in this call
+    held: dict = field(default_factory=dict)  # slot type -> slot id held in this call
+    model: str = "gemini-3.8-live"
+    created_by: dict = field(init=False)
+
+    def __post_init__(self):
+        self.created_by = {"agent": "call-agent", "model": self.model}
+
+
+def _refuse(why, final=False):
+    return {"status": "refused", "guidance": why + (" Do not call this tool again." if final else "")}
+
+
+_ENDED = "The call is over."
+
+
+def make_call_tools(ctx: CallContext, db) -> list[FunctionTool]:
+    call = {"id": ctx.call_id, "labId": ctx.lab["id"], "reportId": ctx.report["id"], "patientId": ctx.patient["id"]}
+    if ctx.report.get("patientId") != call["patientId"] or ctx.report.get("labId") != call["labId"]:
+        raise ValueError("report does not belong to this patient and lab")
+    doc = db.collection("calls").document(ctx.call_id).get()
+    if not doc.exists or any(doc.get(k) != call[k] for k in ("labId", "reportId", "patientId")):
+        raise ValueError("call document does not match this lab, report and patient")
+    n = ctx.lab.get("maxIdentityAttempts")
+    max_attempts = n if type(n) is int and n > 0 else 3
+
+    def escalate(reason):
+        ctx.escalated = True  # before the write: a failed write must not let end_call say completed
+        create_escalation(db, lab_id=call["labId"], report_id=call["reportId"], call_id=ctx.call_id,
+                          reason=reason, created_by=ctx.created_by)
+
+    def need_identity():
+        if ctx.ended:
+            return _refuse(_ENDED, True)
+        if ctx.consent is None:
+            return _refuse("Ask for consent first and call record_consent.")
+        if not ctx.consent or ctx.must_end:
+            return _refuse("The patient did not agree to continue. Say goodbye politely and call end_call.", True)
+        if not ctx.verified:
+            return _refuse("Confirm identity first: ask for the year of birth and call verify_identity.")
+
+    def record_consent(given: bool) -> dict:
+        """Record whether the patient agreed to continue with the recorded call. Call this first."""
+        if ctx.ended:
+            return _refuse(_ENDED, True)
+        if ctx.consent is not None:
+            return _refuse("Consent is already recorded.", True)
+        ctx.consent = given is True  # only a real True counts: "no", 1 or None are not consent
+        if ctx.consent:
+            return {"status": "ok", "guidance": "Thank them and ask for their year of birth."}
+        ctx.must_end = True
+        escalate("consent_refused")
+        return {"status": "ended", "guidance": "Thank them politely, say the lab will follow up, then call end_call."}
+
+    def verify_identity(year_of_birth: int) -> dict:
+        """Check the patient's year of birth, as a four-digit year."""
+        if ctx.ended:
+            return _refuse(_ENDED, True)
+        if ctx.consent is None:
+            return _refuse("Ask for consent first and call record_consent.")
+        if not ctx.consent:
+            return _refuse("The patient did not agree to continue. Say goodbye politely and call end_call.", True)
+        if ctx.must_end or ctx.attempts >= max_attempts:
+            return _refuse("Identity could not be confirmed. Say goodbye politely and call end_call.", True)
+        if ctx.verified:
+            return {"status": "ok", "name": ctx.patient["name"]}
+        if (type(year_of_birth) is not int or not 1900 <= year_of_birth <= datetime.date.today().year):
+            return {"status": "retry", "guidance": "Ask for the full four-digit year of birth."}
+        if year_of_birth == ctx.patient["yearOfBirth"]:
+            ctx.verified = True
+            return {"status": "ok", "name": ctx.patient["name"], "guidance": "Identity confirmed. Greet them by name."}
+        ctx.attempts += 1
+        if ctx.attempts >= max_attempts:
+            ctx.must_end = True
+            escalate("identity_failed")
+            return {"status": "ended", "guidance": "Say you cannot confirm identity, that the lab will contact them, then call end_call."}
+        return {"status": "retry", "guidance": "That does not match. Ask once more for the year of birth. Never hint at it."}
+
+    def get_report_summary() -> dict:
+        """Which tests are inside or outside the normal range. Never gives numbers."""
+        if (r := need_identity()):
+            return r
+        if ctx.report.get("status") != _READY:
+            return _refuse("The report is not ready. Say the lab will call again once it is.", True)
+        tests = ctx.report.get("tests") or []
+        if ctx.report.get("hasCritical") is True or any(t.get("flag") == "critical" for t in tests):
+            return {"status": "ok", "ready": True, "hasCritical": True, "tests": []}
+        out, pending = [], 0
+        for t in tests:
+            name = DISPLAY.get(t.get("code") or test_code(t.get("name")))
+            if t.get("flag") in ("normal", "low", "high") and name:
+                out.append({"name": name, "range": "inside" if t["flag"] == "normal" else "outside"})
+            else:
+                pending += 1  # unknown flag, or a test we cannot name safely
+        res = {"status": "ok", "ready": True, "hasCritical": False, "tests": out}
+        if pending:
+            res["pendingReview"] = pending
+        return res
+
+    def list_slots(type: str) -> dict:
+        """List up to 5 free slots. type is book_retest or home_collection."""
+        if (r := need_identity()):
+            return r
+        if type not in _SLOT_TYPES:
+            return {"status": "retry", "guidance": "type must be book_retest or home_collection."}
+        tz = ZoneInfo(ctx.lab.get("timezone", "Asia/Kolkata"))
+        q = (db.collection("slots").where(filter=FieldFilter("labId", "==", call["labId"]))
+             .where(filter=FieldFilter("type", "==", type))
+             .where(filter=FieldFilter("start", ">", datetime.datetime.now(datetime.timezone.utc))).order_by("start"))
+        slots = []
+        for s in q.stream():
+            d = s.to_dict()
+            if d["booked"] < d["capacity"]:
+                st = d["start"].astimezone(tz)
+                ctx.offered.add(s.id)
+                slots.append({"slot_id": s.id, "day": st.strftime("%A %d %B"), "time": st.strftime("%H:%M")})
+            if len(slots) == MAX_SLOTS:
+                break
+        return {"status": "ok", "slots": slots, "guidance": "" if slots else "No slots are free. Offer a doctor callback."}
+
+    def book_slot(slot_id: str) -> dict:
+        """Hold a slot from list_slots for the patient. The lab confirms it later."""
+        if (r := need_identity()):
+            return r
+        if not isinstance(slot_id, str) or not slot_id or "/" in slot_id or slot_id not in ctx.offered:
+            return _refuse("Offer a slot from list_slots first.")
+        snap = db.collection("slots").document(slot_id).get()
+        d = snap.to_dict() if snap.exists else None
+        if not d or d.get("labId") != call["labId"] or d["start"] <= datetime.datetime.now(datetime.timezone.utc):
+            return _refuse("That slot is not available. Offer one from list_slots.")
+        if ctx.held.get(d["type"], slot_id) != slot_id:  # one seat per booking type: the lab can change it later
+            return _refuse("A slot of this type is already held. Say the lab can change it when it confirms.", True)
+        try:
+            held = hold_slot(db, call, snap.id, ActionType(d["type"]), created_by=ctx.created_by)
+        except ValueError:
+            return _refuse("That slot is not available. Offer one from list_slots.")
+        if not held:
+            return _refuse("That slot is full. Offer another from list_slots.")
+        ctx.held[d["type"]] = slot_id
+        return {"status": "ok", "guidance": "The slot is held, not confirmed. Say the lab will confirm it. Never read the slot id aloud."}
+
+    def request_doctor_callback(reason: str) -> dict:
+        """Ask for a doctor to call the patient back. reason is a short note."""
+        if (r := need_identity()):
+            return r
+        create_action(db, call, ActionType.doctor_callback, created_by=ctx.created_by, reason=str(reason)[:MAX_REASON])
+        return {"status": "ok", "guidance": "Say the lab will arrange a doctor callback."}
+
+    def escalate_to_human(reason: str) -> dict:
+        """Hand over to staff. reason is asked_for_human, distress or emergency."""
+        if ctx.ended:
+            return _refuse(_ENDED, True)
+        if reason not in _REASONS:
+            return {"status": "retry", "guidance": "reason must be asked_for_human, distress or emergency."}
+        escalate(reason)
+        if reason == "emergency":
+            return {"status": "ok", "guidance": "Tell the patient to call 112 now. Staff will follow up."}
+        return {"status": "ok", "guidance": "Say a staff member will contact them soon."}
+
+    def set_preferred_language(lang: str) -> dict:
+        """Switch the call language. lang is en-hi (English and Hindi) or ta (Tamil)."""
+        if ctx.ended:
+            return _refuse(_ENDED, True)
+        if lang not in LANGUAGES:
+            return {"status": "retry", "guidance": f"lang must be one of {', '.join(LANGUAGES)}."}
+        ctx.language = lang
+        return {"status": "ok", "guidance": "Switch to this language now."}
+
+    def end_call(status: str) -> dict:
+        """End the call. status is completed or failed."""
+        ctx.ended = ctx.must_end = True
+        if ctx.escalated:
+            s = "escalated"
+        elif ctx.consent is not True or not ctx.verified:
+            s = "failed"
+        else:
+            s = status if status in ("completed", "failed") else "completed"
+        ctx.end_status = s
+        return {"status": "ended", "callStatus": s}
+
+    # ADK runs the function calls of one model message at once, on pool threads. Every tool checks and then changes
+    # ctx, so one call's tools take turns; other calls are not held up.
+    lock = threading.Lock()
+
+    def one_at_a_time(f):
+        @functools.wraps(f)  # FunctionTool reads the name, docstring and signature through this
+        def run(*args, **kwargs):
+            with lock:
+                return f(*args, **kwargs)
+        return run
+
+    blocking = {record_consent, verify_identity, get_report_summary, book_slot, end_call}
+    tools = []
+    for f in (record_consent, verify_identity, get_report_summary, list_slots, book_slot,
+              request_doctor_callback, escalate_to_human, set_preferred_language, end_call):
+        tool = FunctionTool(one_at_a_time(f))
+        if f in blocking:
+            tool.behavior = types.Behavior.BLOCKING
+        tools.append(tool)
+    return tools
