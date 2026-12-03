@@ -7,6 +7,7 @@ resource "google_project_service" "api" {
     "aiplatform", "discoveryengine", "run", "cloudbuild", "artifactregistry", "firestore", "firebase",
     "firebasehosting", "firebaserules", "identitytoolkit", "storage", "eventarc", "cloudtasks", "cloudscheduler",
     "pubsub", "bigquery", "secretmanager", "iam", "texttospeech",
+    "iamcredentials", "sts", # GitHub Actions sign-in (github.tf)
   ])
   service                    = "${each.key}.googleapis.com"
   disable_on_destroy         = false
@@ -130,4 +131,28 @@ resource "google_bigquery_table" "call_facts" {
 resource "google_firebase_hosting_site" "portal" {
   provider = google-beta
   site_id  = "medsense-hack"
+}
+
+# The staff portal's Firebase config. The deploy workflow reads apiKey and appId from it at build time.
+resource "google_firebase_web_app" "portal" {
+  provider     = google-beta
+  display_name = "MedSense portal"
+}
+
+# Staff sign in with email and password. Accounts are made by admins (seed/load.py, Admin SDK), never by visitors:
+# without disabled_user_signup anyone holding the public apiKey could create an account.
+resource "google_identity_platform_config" "auth" {
+  provider = google-beta
+  sign_in {
+    email {
+      enabled           = true
+      password_required = true
+    }
+  }
+  client {
+    permissions {
+      disabled_user_signup   = true
+      disabled_user_deletion = true
+    }
+  }
 }

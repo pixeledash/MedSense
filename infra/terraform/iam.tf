@@ -8,7 +8,7 @@ resource "google_service_account" "sa" {
 }
 
 locals {
-  sa_names = ["portal-api", "parser", "call", "action", "staff-ops", "invoker", "build"]
+  sa_names = ["portal-api", "parser", "call", "action", "staff-ops", "invoker", "build", "deploy"]
   sa       = { for k, v in google_service_account.sa : k => v.email }
   # "account role" pairs, one grant each
   project_roles = [

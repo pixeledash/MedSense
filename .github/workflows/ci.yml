@@ -1,0 +1,118 @@
+# Tests on every push and pull request. A push to main also deploys the four services and the portal.
+# Cloud access is Workload Identity Federation (infra/terraform/github.tf): no keys are stored, and Google accepts
+# the token only from this repository's main branch. Terraform still runs by hand and owns every service setting;
+# this workflow only swaps images and publishes Hosting.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # Pull requests: the newest run wins. main: one run at a time, so an older deploy never lands after a newer one.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PROJECT_ID: grestok-hack
+  REGION: us-central1
+  WIF_PROVIDER: projects/991223211144/locations/global/workloadIdentityPools/github/providers/medsense
+  DEPLOY_SA: sa-deploy@grestok-hack.iam.gserviceaccount.com
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+        with:
+          enable-cache: true
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21" # the Firestore emulator needs Java 21+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: portal/package-lock.json
+      - run: uv sync --frozen --all-groups # the tests import seed/, which needs the seed group
+      - run: npm ci
+        working-directory: portal
+      - name: Python tests (Firestore and Auth emulators, project demo-medsense, no cloud)
+        run: npx --yes firebase-tools@15 emulators:exec --only firestore,auth --project demo-medsense "uv run pytest -q"
+      - name: Portal tests and build
+        working-directory: portal
+        run: npm test && npm run build
+
+  services:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [portal-api, report-parser, call-agent, action-agent]
+    env:
+      SVC: ${{ matrix.service }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.DEPLOY_SA }}
+      - uses: google-github-actions/setup-gcloud@v3
+      - name: Build and push the image
+        run: |
+          IMAGE="$REGION-docker.pkg.dev/$PROJECT_ID/medsense/$SVC:$GITHUB_SHA"
+          gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
+          docker build --build-arg SERVICE="$SVC" -t "$IMAGE" .
+          docker push "$IMAGE"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+      - name: Swap the image in (Terraform owns every other setting)
+        run: gcloud run services update "$SVC" --image "$IMAGE" --region "$REGION" --project "$PROJECT_ID"
+
+  hosting:
+    needs: services
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: portal/package-lock.json
+      - id: auth
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.DEPLOY_SA }}
+          token_format: access_token
+      - name: Read the portal's Firebase config (public values; they ship in the page anyway)
+        env:
+          TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          API="https://firebase.googleapis.com/v1beta1/projects/$PROJECT_ID/webApps"
+          APP=$(curl -sSf -H "Authorization: Bearer $TOKEN" "$API" | jq -r '.apps[] | select(.displayName == "MedSense portal") | .appId')
+          [ -n "$APP" ] || { echo "::error::No 'MedSense portal' web app: run the Terraform apply first"; exit 1; }
+          curl -sSf -H "Authorization: Bearer $TOKEN" "$API/$APP/config" | jq -r '
+            "VITE_FIREBASE_API_KEY=\(.apiKey)", "VITE_FIREBASE_APP_ID=\(.appId)",
+            "VITE_FIREBASE_PROJECT_ID=\(.projectId)", "VITE_FIREBASE_AUTH_DOMAIN=\(.authDomain)"' >> "$GITHUB_ENV"
+      - name: Build the portal
+        working-directory: portal
+        env:
+          VITE_CALL_WS_URL: wss://call-agent-991223211144.us-central1.run.app/ws
+        run: npm ci && npm run build
+      - name: Publish to Firebase Hosting (Hosting only; Terraform owns rules and indexes)
+        run: npx --yes firebase-tools@15 deploy --only hosting --project "$PROJECT_ID" --non-interactive

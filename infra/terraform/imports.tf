@@ -42,7 +42,7 @@ import {
 }
 
 import {
-  for_each = toset(local.sa_names)
+  for_each = setsubtract(local.sa_names, ["deploy"]) # sa-deploy is new; the rest already exist
   to       = google_service_account.sa[each.key]
   id       = "projects/${var.project_id}/serviceAccounts/sa-${each.key}@${var.project_id}.iam.gserviceaccount.com"
 }

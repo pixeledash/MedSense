@@ -1,9 +1,11 @@
 """infra/terraform safety rails, by scanning the .tf files: additive IAM, APIs never disabled,
-the forbidden project refused, data resources kept, and deploy.sh reduced to an image swap."""
+the forbidden project refused, data resources kept, deploys reduced to an image swap, and GitHub's
+cloud access limited to pushes to main."""
 import re
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).parent.parent
 TF = "\n".join(p.read_text() for p in sorted((ROOT / "infra" / "terraform").glob("*.tf")))
@@ -49,7 +51,27 @@ def test_data_deletion_guards():
     assert "force_destroy" not in TF
 
 
-def test_deploy_sh_only_swaps_the_image():
-    sh = (ROOT / "infra" / "deploy.sh").read_text()
-    assert not re.search(r"env-vars|allow-unauthenticated|iam-policy-binding|run deploy", sh)
+@pytest.mark.parametrize("path", ["infra/deploy.sh", ".github/workflows/ci.yml"])
+def test_deploys_only_swap_the_image(path):
+    sh = (ROOT / path).read_text()
+    assert not re.search(r"env-vars|allow-unauthenticated|iam-policy-binding|run deploy|deploy --only (?!hosting\s)", sh)
     assert 'gcloud run services update "$SVC" --image "$IMAGE"' in sh
+
+
+def test_github_can_only_deploy_from_main_of_this_repo():
+    provider = blocks("google_iam_workload_identity_pool_provider")["github"]
+    assert 'assertion.repository_id == \\"${var.github_repository_id}\\" && assertion.ref == \\"refs/heads/main\\"' in provider
+    assert "attribute.repository_id/${var.github_repository_id}" in blocks("google_service_account_iam_member")["github_deploys_as_sa_deploy"]
+
+
+def test_only_main_pushes_get_cloud_credentials():
+    wf = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())
+    assert wf["permissions"] == {"contents": "read"}
+    deploying = [j for j in wf["jobs"].values() if j.get("permissions", {}).get("id-token") == "write"]
+    assert deploying
+    for job in deploying:
+        assert job["if"] == "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+
+
+def test_visitors_cannot_create_staff_accounts():
+    assert has(blocks("google_identity_platform_config")["auth"], "disabled_user_signup", "true")
