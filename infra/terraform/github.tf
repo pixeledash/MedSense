@@ -34,13 +34,6 @@ resource "google_service_account_iam_member" "github_deploys_as_sa_deploy" {
 
 # sa-deploy pushes images, swaps them into the four services and publishes Hosting. It gets no data access
 # and no project-wide Cloud Run role.
-resource "google_artifact_registry_repository_iam_member" "deploy_pushes_images" {
-  repository = google_artifact_registry_repository.medsense.name
-  location   = var.region
-  role       = "roles/artifactregistry.writer"
-  member     = "serviceAccount:${local.sa["deploy"]}"
-}
-
 resource "google_cloud_run_v2_service_iam_member" "deploy_updates_services" {
   for_each = local.services
   name     = google_cloud_run_v2_service.svc[each.key].name
@@ -57,9 +50,10 @@ resource "google_service_account_iam_member" "deploy_acts_as_runtime" {
   member             = "serviceAccount:${local.sa["deploy"]}"
 }
 
-# Hosting admin also lets the workflow read the portal's public Firebase config.
+# Hosting admin also lets the workflow read the portal's public Firebase config. Artifact Registry writer is
+# project-wide because the owner account cannot set IAM on the repo itself; medsense is the project's only repo.
 resource "google_project_iam_member" "deploy" {
-  for_each = toset(["firebasehosting.admin", "serviceusage.serviceUsageConsumer"])
+  for_each = toset(["firebasehosting.admin", "serviceusage.serviceUsageConsumer", "artifactregistry.writer"])
   project  = var.project_id
   role     = "roles/${each.key}"
   member   = "serviceAccount:${local.sa["deploy"]}"
