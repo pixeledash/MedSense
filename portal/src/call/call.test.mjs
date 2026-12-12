@@ -356,3 +356,16 @@ test('hanging up ends the call for good once it has joined, but a refused microp
   assert.equal(await f.answer(), undefined)
   assert.equal(f.answerShown(), true)
 })
+
+test('each finished caption carries the language its script shows, for screen readers; the speaker stays English', async () => {
+  const f = await page()
+  const ws = await f.answer()
+  ws.onopen()
+  for (const text of ['നമസ്കാരം, report ready aanu', 'வணக்கம்', 'नमस्ते', 'Hello'])
+    ws.onmessage({ data: JSON.stringify({ type: 'caption', who: 'agent', text, final: true }) })
+  ws.onmessage({ data: JSON.stringify({ type: 'caption', who: 'patient', text: ' ശരി ', final: true }) })
+  const lines = [...f.dom.window.document.querySelectorAll('#captions p')]
+  assert.deepEqual(lines.map((p) => [p.lang, p.querySelector('span')?.lang]), [['', 'ml'], ['', 'ta'], ['', 'hi'], ['', ''], ['', 'ml']])
+  assert.equal(lines[0].textContent, 'Assistant: നമസ്കാരം, report ready aanu')
+  assert.equal(lines[4].textContent, 'You: ശരി')
+})

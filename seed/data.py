@@ -4,7 +4,7 @@ LAB_ID = "lab-demo"
 LAB = {
     "name": "Demo Diagnostics (synthetic)",
     "timezone": "Asia/Kolkata",
-    "callingWindow": {"start": "09:00", "end": "19:00"},
+    "callingWindow": {"start": "00:00", "end": "23:59"},  # demo: judges may test at any hour
     "maxCallAttempts": 3,
     "retryGapMinutes": 2,  # demo value
     "ringSeconds": 60,
@@ -31,10 +31,13 @@ _P = [
     ("p11", "Lakshmi Narayanan", 1969, "second"), ("p12", "Karthik Subramanian", 1996, "second"),
     ("p13", "Selvi Rajan", 1958, "second"), ("p14", "Murugan Pillai", 1950, "second"),
     ("p15", "Divya Krishnan", 2004, "second"),
+    ("p16", "Anjali Nair", 1987, "malayalam"), ("p17", "Joseph Varghese", 1963, "malayalam"),
+    ("p18", "Rajeev Kurup", 1955, "malayalam"), ("p19", "Shabna Rahman", 1994, "malayalam"),
+    ("p20", "Meera Menon", 2002, "malayalam"),
 ]
 PATIENTS = [
     {"id": i, "name": n, "yearOfBirth": y, "group": g, "phone": f"+91 00000 000{k:02d}",
-     "preferredLanguage": "ta" if g == "second" else "en-hi", "consentStatus": "pending"}
+     "preferredLanguage": {"second": "ta", "malayalam": "ml"}.get(g, "en-hi"), "consentStatus": "pending"}
     for k, (i, n, y, g) in enumerate(_P, 1)
 ]
 
@@ -77,6 +80,11 @@ PDFS = [
     {"file": "r13.pdf", "patient": "p13", "layout": "two-column", "tests": [CHOL("224", "high"), A1C("6.9", "high"), HGB("11.2", "low"), CREAT("0.7", "normal")]},
     {"file": "r14.pdf", "patient": "p14", "layout": "scan", "tests": [K("5.8", "high"), CREAT("1.9", "high"), NA("137", "normal")]},
     {"file": "r15.pdf", "patient": "p15", "layout": "list", "tests": [PLT("14", "critical"), HGB("11.5", "low"), WBC("3.2", "low")]},
+    {"file": "r16.pdf", "patient": "p16", "layout": "table", "tests": [HGB("12.8", "normal"), PLT("260", "normal"), TSH("1.5", "normal"), VITD("35", "normal")]},
+    {"file": "r17.pdf", "patient": "p17", "layout": "list", "tests": [GLU("94", "normal"), CREAT("1.0", "normal"), K("4.1", "normal"), NA("142", "normal")]},
+    {"file": "r18.pdf", "patient": "p18", "layout": "two-column", "tests": [CHOL("246", "high"), GLU("118", "high"), CREAT("1.4", "high"), HGB("13.6", "normal", True)]},
+    {"file": "r19.pdf", "patient": "p19", "layout": "table", "tests": [HGB("10.4", "low"), VITD("12", "low"), TSH("5.6", "high"), WBC("7.0", "normal")]},
+    {"file": "r20.pdf", "patient": "p20", "layout": "list", "tests": [NA("118", "critical"), K("3.9", "normal"), GLU("90", "normal")]},
 ]
 
 

@@ -180,6 +180,9 @@ def sweep(db, publish_ended, now) -> int:
                      {"endedAt": firestore.SERVER_TIMESTAMP, "endedBy": "portal-api-sweep", "endedPublished": False}):
                 n += 1
                 _ended(db, snap.id, c, "failed")
+                # The patient had joined. Display only, so a separate write is fine.
+                db.collection("reports").document(c["reportId"]).update(
+                    {"status": "called", "updatedAt": firestore.SERVER_TIMESTAMP})
         except Exception:
             log.warning("sweep: could not fail a call")
     for snap in db.collection("calls").where("endedPublished", "==", False).stream():

@@ -131,6 +131,12 @@ def test_model_cannot_set_approval_or_patient_fields():
     assert tools["create_action"]("update_language")["status"] == "refused"
 
 
+def test_update_language_names_every_code():  # the model reads the docstring; without the codes it learns them from a refusal
+    doc = action_agent.Plan().tools()["update_language"].__doc__
+    assert all(code in doc for code in action_agent.LANGUAGES)
+    assert action_agent.Plan().tools()["update_language"]("ml")["status"] == "ok"
+
+
 @pytest.mark.parametrize("bad", [
     dict(feedback_score=9), dict(sentiment="angry"), dict(feedback_score=True), dict(summary="x" * 601),
     dict(requests=["x" * 201]), dict(requests=["a"] * 11), dict(safety_flags=["x" * 301]), dict(requests="oops")])
@@ -247,12 +253,23 @@ def test_escalated_call_without_escalation_doc_is_marked(seeded):
 @pytest.mark.parametrize("said,reason", [
     ("meri chest pain ho rahi hai", "emergency"), ("I can\u2019t breathe", "emergency"),
     ("mujhe behosh jaisa lag raha hai", "emergency"), ("kisi aadmi se baat karni hai", "asked_for_human"),
-    ("I want to talk to a person", "asked_for_human"), ("doctor se baat karao", "asked_for_human")])
+    ("I want to talk to a person", "asked_for_human"), ("doctor se baat karao", "asked_for_human"),
+    ("enikku nenju vedana undu", "emergency"), ("ശ്വാസം കിട്ടുന്നില്ല", "emergency"),
+    ("oru aalodu samsarikkanam", "asked_for_human"), ("ശ്വാസമെടുക്കാൻ പറ്റുന്നില്ല", "emergency"),
+    ("nenjil vedana thonnunnu", "emergency"), ("അമ്മയ്ക്ക് ബോധമില്ല", "emergency"),
+    ("ഒരാളോട് സംസാരിക്കണം", "asked_for_human")])
 def test_backstop_escalates_what_the_model_missed(seeded, said, reason):
     run(seeded, fake(ok), turns=say(said))
     assert docs(seeded, "escalations")[f"{CALL}_{reason}"]["status"] == "open"
     o = outcome(seeded).to_dict()
     assert o["escalations"] == [reason] and o["needsFollowUp"] is True
+
+
+@pytest.mark.parametrize("said", ["ഹാവൂ, ആശ്വാസം", "aashwasam aayi", "enikku vishwasam undu", "ഞാൻ ഡോക്ടറോട് സംസാരിക്കാം",
+                                  "njan doctorodu samsarikkam"])
+def test_backstop_quiet_on_everyday_malayalam(seeded, said):  # relief, trust, "I'll talk to my doctor"
+    run(seeded, fake(ok), turns=say(said))
+    assert docs(seeded, "escalations") == {}
 
 
 def test_backstop_quiet_when_nothing_said_and_no_double(seeded):

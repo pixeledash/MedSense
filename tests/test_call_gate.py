@@ -166,13 +166,13 @@ def test_channel_close_sends_ended(monkeypatch):
 
 
 def test_call_started_logs_model_and_vad(calls, capsys, monkeypatch, env):
-    for want in (400, None):
-        monkeypatch.setattr(call_agent, "VAD_SILENCE_MS", want)
+    for want in ({"silence_duration_ms": 400, "start_of_speech_sensitivity": "START_SENSITIVITY_LOW"}, {}):
+        monkeypatch.setattr(call_agent, "VAD", want)
         env.db.collection("calls").document(CALL).update({"status": "ringing"})
         with connect() as ws:
             start(ws)
         line = next(json.loads(x) for x in capsys.readouterr().out.splitlines() if '"call_started"' in x)
-        assert (line["model"], line["vadSilenceMs"], line["callId"]) == (call_agent.MODEL, want, CALL)
+        assert (line["model"], line["vad"], line["callId"]) == (call_agent.MODEL, want, CALL)
 
 
 def test_spike_key_and_spike_tool_are_gone():

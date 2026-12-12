@@ -35,13 +35,14 @@ def url():
     server.wait()
 
 
-@pytest.mark.parametrize("value", ["abc", "500ms", "0", "-5"])
-def test_bad_vad_setting_stops_the_server_at_boot(value):  # not a green /health with every call failing
+@pytest.mark.parametrize("name,value", [("VAD_SILENCE_MS", v) for v in ("abc", "500ms", "0", "-5")] + [
+    ("VAD_PREFIX_MS", "0"), ("VAD_START", "medium"), ("VAD_END", "LOW")])
+def test_bad_vad_setting_stops_the_server_at_boot(name, value):  # not a green /health with every call failing
     cmd = re.search(r"^CMD (.+)$", (ROOT / "Dockerfile").read_text(), re.M)[1].replace("0.0.0.0", "127.0.0.1")
     env = os.environ | {"SERVICE": "call-agent", "PORT": "0", "PYTHONPATH": "shared:services/call-agent",
-                        "GOOGLE_APPLICATION_CREDENTIALS": "/nonexistent", "VAD_SILENCE_MS": value}
+                        "GOOGLE_APPLICATION_CREDENTIALS": "/nonexistent", name: value}
     r = subprocess.run(["sh", "-c", cmd], cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
-    assert r.returncode != 0 and "VAD_SILENCE_MS" in r.stderr
+    assert r.returncode != 0 and name in r.stderr
 
 
 async def first_message(url, message):

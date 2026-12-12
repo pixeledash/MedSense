@@ -1,4 +1,4 @@
-"""Write the 15 synthetic lab reports to seed/pdfs/. Run: uv run --group seed python -m seed.make_pdfs"""
+"""Write the 20 synthetic lab reports to seed/pdfs/. Run: uv run --group seed python -m seed.make_pdfs"""
 import datetime
 import random
 import sys

@@ -100,7 +100,7 @@ class Plan:
             return self._try(self._escalation, reason)
 
         def update_language(lang: str) -> dict:
-            """Save the patient's preferred language."""
+            """Save the patient's preferred language: en-hi (English and Hindi), ta (Tamil) or ml (Malayalam)."""
             return self._try(self._language, lang)
         t = Tools({f.__name__: f for f in (record_outcome, create_action, create_escalation, update_language)})
         t.reset = self.reset
@@ -198,14 +198,20 @@ def _prompt(turns, summary, patient):
             f"{d}\n{payload}\n{d}")
 
 
-# Clear emergency and "a person please" phrases, English and Hindi. A floor under the model, not a classifier.
-_EMERGENCY = ("chest pain", "can't breathe", "cannot breathe", "unconscious", "suicide", "emergency", "saans", "behosh")
+# Clear emergency and "a person please" phrases, English, Hindi and Malayalam. A floor under the model, not a classifier.
+# A leading space means the start of a word: Malayalam "breath" (ശ്വാസം) sits inside relief (ആശ്വാസം) and trust (വിശ്വാസം).
+_EMERGENCY = ("chest pain", "can't breathe", "cannot breathe", "unconscious", "suicide", "emergency", "saans", "behosh",
+              "nenju vedana", "nenjuvedana", "nenjil vedana", "നെഞ്ചുവേദന", "നെഞ്ച് വേദന", "നെഞ്ചിൽ വേദന",
+              " shwasam", " swasam", " swaasam", " ശ്വാസ", "bodham", "bodhakshayam", "ബോധം", "ബോധമില്ല", "ബോധക്ഷയം")
 _HUMAN = ("insaan se baat", "kisi aadmi se baat", "doctor se baat", "talk to a person", "speak to a person",
-          "talk to a human", "speak to a human", "real person")
+          "talk to a human", "speak to a human", "real person",
+          # "want to talk" (-kkanam), never "I'll talk" (-kkam): "I'll talk to my doctor" is not a request for a person
+          "aalodu samsarikkanam", "oralodu samsarikkanam", "doctorodu samsarikkanam", "manushyanodu samsarikkanam",
+          "ആളോട് സംസാരിക്കണം", "ഒരാളോട് സംസാരിക്കണം", "ഡോക്ടറോട് സംസാരിക്കണം", "മനുഷ്യനോട് സംസാരിക്കണം")
 
 
 def _said(turns, phrases):
-    return any(p in t["text"].lower().replace("\u2019", "'") for t in turns if t["role"] == "patient" for p in phrases)
+    return any(p in " " + t["text"].lower().replace("\u2019", "'") for t in turns if t["role"] == "patient" for p in phrases)
 
 
 def _reasons(db, cid):

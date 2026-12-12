@@ -25,17 +25,32 @@ MUST_END_POLL_S = 0.1
 APP = "call-agent"
 
 
-def _vad_silence_ms() -> int | None:
+VAD_ENV = {  # environment variable -> AutomaticActivityDetection field. Unset: the model's own default.
+    "VAD_SILENCE_MS": "silence_duration_ms",  # the pause that ends the caller's turn
+    "VAD_PREFIX_MS": "prefix_padding_ms",  # speech needed before a turn, or a barge-in, starts
+    "VAD_START": "start_of_speech_sensitivity",  # low or high; low: noise is less likely to start a turn
+    "VAD_END": "end_of_speech_sensitivity",  # low or high
+}
+
+
+def _vad() -> dict:
     """Read once at import, so a bad value stops the server at boot instead of failing every call."""
-    value = os.environ.get("VAD_SILENCE_MS")  # unset: the model's own end-of-speech pause
-    if value is None:
-        return None
-    if not value.isdigit() or int(value) == 0:
-        raise SystemExit(f"VAD_SILENCE_MS must be a whole number of milliseconds above 0, not {value!r}")
-    return int(value)
+    vad = {}
+    for name, field in VAD_ENV.items():
+        if (value := os.environ.get(name)) is None:
+            continue
+        if field.endswith("_ms"):
+            if not value.isdigit() or int(value) == 0:
+                raise SystemExit(f"{name} must be a whole number of milliseconds above 0, not {value!r}")
+            vad[field] = int(value)
+        elif value in ("low", "high"):
+            vad[field] = f"{field.split('_')[0].upper()}_SENSITIVITY_{value.upper()}"  # e.g. START_SENSITIVITY_LOW
+        else:
+            raise SystemExit(f"{name} must be low or high, not {value!r}")
+    return vad
 
 
-VAD_SILENCE_MS = _vad_silence_ms()
+VAD = _vad()
 
 
 def run_config() -> RunConfig:
@@ -47,8 +62,8 @@ def run_config() -> RunConfig:
         session_resumption=types.SessionResumptionConfig(),
         context_window_compression=types.ContextWindowCompressionConfig(sliding_window=types.SlidingWindow()),
         realtime_input_config=types.RealtimeInputConfig(
-            automatic_activity_detection=types.AutomaticActivityDetection(silence_duration_ms=VAD_SILENCE_MS)
-        ) if VAD_SILENCE_MS else None,
+            automatic_activity_detection=types.AutomaticActivityDetection(**VAD)
+        ) if VAD else None,
         # The tools are sync Firestore calls: never on the event loop. ADK keeps one pool per event loop, shared by every
         # call on the instance, so size it for the instance's calls (deploy.sh sets no --concurrency: 32).
         tool_thread_pool_config=ToolThreadPoolConfig(max_workers=32),
@@ -68,8 +83,9 @@ async def forward(channel: CallChannel, event: Event) -> bool:
                 sent = True
     for call in event.get_function_calls():
         await channel.send_event({"type": "tool_call", "name": call.name})
-    for result in event.get_function_responses():
-        await channel.send_event({"type": "tool_result", "name": result.name})
+    for result in event.get_function_responses():  # the status only (ok, retry, unclear...), never a value
+        status = result.response.get("status") if isinstance(result.response, dict) else None
+        await channel.send_event({"type": "tool_result", "name": result.name, "status": status})
     for who, t in (("patient", event.input_transcription), ("agent", event.output_transcription)):
         if t and t.text:
             await channel.send_event({"type": "caption", "who": who, "text": t.text, "final": bool(t.finished)})

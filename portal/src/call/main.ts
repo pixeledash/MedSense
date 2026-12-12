@@ -145,6 +145,9 @@ async function start() {
   }
 }
 
+// The page is lang="en": a screen reader reads Malayalam, Tamil or Hindi words with the right voice only if tagged.
+const SCRIPTS: [RegExp, string][] = [[/[\u0D00-\u0D7F]/, 'ml'], [/[\u0B80-\u0BFF]/, 'ta'], [/[\u0900-\u097F]/, 'hi']]
+
 function caption({ who, text, final }: { who: 'agent' | 'patient'; text: string; final: boolean }) {
   if (!final) {
     live.textContent += text
@@ -152,7 +155,12 @@ function caption({ who, text, final }: { who: 'agent' | 'patient'; text: string;
   }
   if (who === 'agent') live.textContent = ''
   const line = document.createElement('p')
-  line.textContent = `${who === 'agent' ? 'Assistant' : 'You'}: ${text.trim()}`
+  line.className = who
+  const said = document.createElement('span')  // only the words get the tag: "Assistant:" stays in the page's English
+  said.textContent = text.trim()
+  const lang = SCRIPTS.find(([script]) => script.test(text))?.[1]
+  if (lang) said.lang = lang
+  line.append(`${who === 'agent' ? 'Assistant' : 'You'}: `, said)
   captions.append(line)
 }
 

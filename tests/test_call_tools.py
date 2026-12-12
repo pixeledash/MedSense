@@ -47,8 +47,13 @@ def world(db):
     return db
 
 
-def make(db, report=REPORT, consent=None, verified=False, **kw):
-    ctx = CallContext(call_id="c1", lab=LAB, patient=PATIENT, report=report, consent=consent, verified=verified, **kw)
+# What the caller said, for the tests about the model's arguments. Noise has its own tests below.
+SAID = "yes, no, 1950, 1900, 1901"
+
+
+def make(db, report=REPORT, consent=None, verified=False, heard=SAID, **kw):
+    ctx = CallContext(call_id="c1", lab=LAB, patient=PATIENT, report=report, consent=consent, verified=verified,
+                      heard=heard, **kw)
     tools = make_call_tools(ctx, db)
     return pytypes.SimpleNamespace(ctx=ctx, tools=tools, **{x.name: x.func for x in tools})
 
@@ -253,7 +258,8 @@ def test_escalate_reasons(t, world):
 def test_set_language(t):
     assert t.set_preferred_language("ta")["status"] == "ok" and t.ctx.language == "ta"
     assert t.set_preferred_language("fr")["status"] == "retry" and t.ctx.language == "ta"
-    assert set(LANGUAGES) == {"en-hi", "ta"}
+    assert t.set_preferred_language("ml")["status"] == "ok" and t.ctx.language == "ml"  # Malayalam, Manglish too
+    assert set(LANGUAGES) == {"en-hi", "ta", "ml"}
 
 
 def test_end_call_status_from_state(t, v, c):
@@ -297,7 +303,8 @@ def test_mismatched_ids_refuse_construction(world):
 
 @pytest.mark.parametrize("n", [0, -1, True, "3", None])
 def test_bad_max_attempts_default_to_three(world, n):
-    ctx = CallContext(call_id="c1", lab={**LAB, "maxIdentityAttempts": n}, patient=PATIENT, report=REPORT, consent=True)
+    ctx = CallContext(call_id="c1", lab={**LAB, "maxIdentityAttempts": n}, patient=PATIENT, report=REPORT, consent=True,
+                      heard=SAID)
     f = {x.name: x.func for x in make_call_tools(ctx, world)}["verify_identity"]
     assert [f(1950)["status"] for _ in range(3)] == ["retry", "retry", "ended"]
 
@@ -317,7 +324,7 @@ def test_escalated_is_set_before_the_write(world):
             if n == "escalations":
                 raise RuntimeError("down")
             return world.collection(n)
-    ctx = CallContext(call_id="c1", lab=LAB, patient=PATIENT, report=REPORT)
+    ctx = CallContext(call_id="c1", lab=LAB, patient=PATIENT, report=REPORT, heard=SAID)
     f = {x.name: x.func for x in make_call_tools(ctx, NoEscalations())}
     with pytest.raises(RuntimeError):
         f["record_consent"](False)
@@ -351,7 +358,7 @@ def test_no_tool_takes_an_id_for_call_patient_report_or_lab(t):
 def test_prompt_rules(t):
     p = build_prompt(t.ctx)
     for s in (LAB["name"], "112", "pendingReview", "doctor", "set_preferred_language", "number, value or unit",
-              "slot id", "frightening", "no hours, prices", "feel unwell"):
+              "slot id", "frightening", "no hours, prices", "feel unwell", "Manglish"):
         assert s in p
 
 
@@ -415,7 +422,7 @@ def slow(monkeypatch):
     monkeypatch.setattr(call_tools, "create_escalation", escalate)
 
     def build(**kw):
-        ctx = SlowCtx(call_id="c1", lab=LAB, patient=PATIENT, report=REPORT, **kw)
+        ctx = SlowCtx(call_id="c1", lab=LAB, patient=PATIENT, report=REPORT, **({"heard": SAID} | kw))
         tools = {x.name: x.func for x in make_call_tools(ctx, SlowDB())}
 
         def together(*calls):  # (tool name, kwargs) each on its own thread, as ADK's pool runs them
@@ -474,3 +481,52 @@ def test_locked_tools_keep_their_declarations(t):
     assert decl["verify_identity"].description == "Check the patient's year of birth, as a four-digit year."
     assert list(params["book_slot"]["properties"]) == ["slot_id"] and list(params["record_consent"]["properties"]) == ["given"]
     assert not (params["get_report_summary"] or {}).get("properties")
+
+
+# ---- an answer counts only in the caller's own words (noise was taken as a yes) -------------------------------
+def test_consent_from_noise_is_not_recorded(world):
+    t = make(world, heard=" Token number forty two, counter three please. Can you hold my bag?")
+    assert t.record_consent(True)["status"] == "unclear" and t.ctx.consent is None and not t.ctx.must_end
+    assert not exists(world, "escalations/c1_consent_refused")
+
+
+@pytest.mark.parametrize("words", [" Yes, that's okay.", " हाँ जी", " haan theek hai", " சரி", " athe", " ശരി", " sheri, kuzhappamilla",
+                                   " kuzhappam illa", " കുഴപ്പം ഇല്ല", " prashnamilla", " അതേ", " seri", " uvvu"])
+def test_a_spoken_yes_is_consent(world, words):
+    t = make(world, heard=words)
+    assert t.record_consent(True)["status"] == "ok" and t.ctx.consent is True
+
+
+def test_a_refusal_needs_a_spoken_no(world):
+    t = make(world, heard=" okay")
+    assert t.record_consent(False)["status"] == "unclear" and t.ctx.consent is None
+    assert not exists(world, "escalations/c1_consent_refused")
+    t.ctx.heard = " नहीं।"
+    assert t.record_consent(False)["status"] == "ended" and t.ctx.consent is False
+
+
+@pytest.mark.parametrize("words", [" ഇല്ല", " illa", " pattilla"])
+def test_a_malayalam_no_is_a_refusal(world, words):
+    t = make(world, heard=words)
+    assert t.record_consent(False)["status"] == "ended" and t.ctx.consent is False
+
+
+def test_a_year_not_said_uses_no_attempt_but_only_twice(world):
+    c = make(world, consent=True, heard=" counter three please")
+    assert [c.verify_identity(1950)["status"] for _ in range(3)] == ["unclear", "unclear", "retry"]
+    assert c.ctx.attempts == 1
+
+
+def test_the_right_year_verifies_even_if_not_heard(world):
+    assert make(world, consent=True, heard="").verify_identity(1985)["status"] == "ok"
+
+
+def test_hear_keeps_the_callers_words_since_the_agents_last_turn():
+    from google.adk.events.event import Event
+    ctx = CallContext(call_id="c1", lab=LAB, patient=PATIENT, report=REPORT)
+    for who, text, done in (("user", "haan", False), ("user", "haan ji", True), ("call_agent", "yes, okay", True)):
+        t = types.Transcription(text=text, finished=done)
+        ctx.hear(Event(author=who, **{"input_transcription" if who == "user" else "output_transcription": t}))
+    assert call_tools._words(ctx.heard) == {"haan", "ji"}  # never the agent's own words
+    ctx.hear(Event(author="call_agent", turn_complete=True))
+    assert ctx.heard == ""

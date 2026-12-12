@@ -29,18 +29,19 @@ IST = ZoneInfo("Asia/Kolkata")
 
 
 def make_slots(today=None):
-    """20 slots on the next 5 working days; ids are fixed so a rerun finds them."""
+    """40 slots on the next 10 working days. Ids carry the date and time, so a rerun finds the ones it shares
+    and adds new days: rerun before a demo to keep slots in the future."""
     day = today or datetime.datetime.now(IST).date()
     days = []
-    while len(days) < 5:
+    while len(days) < 10:
         day += datetime.timedelta(days=1)
         if day.weekday() < 5:
             days.append(day)
     out = []
-    for i in range(20):
+    for i in range(40):
         d, (h, m) = days[i // 4], [(10, 0), (11, 30), (14, 0), (16, 0)][i % 4]
         cap = [1, 2, 3][i % 3]
-        out.append({"id": f"slot{i + 1:02d}", "labId": LAB_ID, "type": ["book_retest", "home_collection"][i % 2],
+        out.append({"id": f"slot-{d:%Y%m%d}-{h:02d}{m:02d}", "labId": LAB_ID, "type": ["book_retest", "home_collection"][i % 2],
                     "start": datetime.datetime(d.year, d.month, d.day, h, m, tzinfo=IST), "capacity": cap,
                     "booked": cap if i % 5 == 4 else 0})  # every fifth slot is full
     return out
@@ -123,7 +124,7 @@ def main(argv=None):
     elif not all(_local(h) for h in hosts):
         sys.exit("refusing: FIRESTORE_EMULATOR_HOST and FIREBASE_AUTH_EMULATOR_HOST must both be set to localhost or 127.0.0.1")
     print(f"Target: {a.project} ({'REAL PROJECT' if a.real else 'emulators'})\nWill create (existing documents are left as they are):\n"
-          f"  1 lab {LAB_ID}, {len(PATIENTS)} patients, 20 slots\n  {len(STAFF)} login accounts with labId and role claims: "
+          f"  1 lab {LAB_ID}, {len(PATIENTS)} patients, {len(make_slots())} slots (new days only)\n  {len(STAFF)} login accounts with labId and role claims: "
           + ", ".join(e for _, e in STAFF) + "\n  claims are set again on logins that already exist\n  passwords -> seed/test-accounts.local.json (git-ignored)")
     if a.real and input(f"Type {REAL} to continue: ") != REAL:
         sys.exit("aborted")

@@ -233,7 +233,7 @@ async def test_opening_turn_is_sent_before_microphone_audio():
 
 
 async def test_run_config(monkeypatch):
-    monkeypatch.setattr(call_session, "VAD_SILENCE_MS", None)
+    monkeypatch.setattr(call_session, "VAD", {})
     seen = {}
     await drive([], seen=seen)
     cfg = seen["run_config"]
@@ -246,25 +246,37 @@ async def test_run_config(monkeypatch):
     assert cfg.tool_thread_pool_config.max_workers == 32  # one pool serves every call on the instance
 
 
-async def test_vad_silence_setting(monkeypatch):
-    monkeypatch.setattr(call_session, "VAD_SILENCE_MS", 500)  # read from the environment once, at import
+async def test_vad_settings(monkeypatch):
+    for name, value in {"VAD_SILENCE_MS": "500", "VAD_PREFIX_MS": "200", "VAD_START": "low", "VAD_END": "high"}.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(call_session, "VAD", call_session._vad())  # read from the environment once, at import
     seen = {}
     await drive([], seen=seen)
-    assert seen["run_config"].realtime_input_config.automatic_activity_detection.silence_duration_ms == 500
+    vad = seen["run_config"].realtime_input_config.automatic_activity_detection
+    assert (vad.silence_duration_ms, vad.prefix_padding_ms) == (500, 200)
+    assert vad.start_of_speech_sensitivity == types.StartSensitivity.START_SENSITIVITY_LOW
+    assert vad.end_of_speech_sensitivity == types.EndSensitivity.END_SENSITIVITY_HIGH
+
+
+async def test_unset_vad_settings_are_left_to_the_model(monkeypatch):
+    monkeypatch.setenv("VAD_START", "low")
+    for name in ("VAD_SILENCE_MS", "VAD_PREFIX_MS", "VAD_END"):
+        monkeypatch.delenv(name, raising=False)
+    assert call_session._vad() == {"start_of_speech_sensitivity": "START_SENSITIVITY_LOW"}
 
 
 async def test_captions_tools_and_turn_end_become_events():
     heard = Event(author="user", input_transcription=types.Transcription(text="kab khulta hai", finished=True))
     said = Event(author="t", output_transcription=types.Transcription(text="Saat baje", finished=False))
     call = content(types.Part(function_call=types.FunctionCall(id="1", name="lab_hours", args={})))
-    result = content(types.Part(function_response=types.FunctionResponse(id="1", name="lab_hours", response={})))
+    result = content(types.Part(function_response=types.FunctionResponse(id="1", name="lab_hours", response={"status": "ok", "hours": "7-9"})))
     all_events = []
     stream = [heard, call, result, said, Event(author="t", turn_complete=True)]
     ch = await drive(stream, on_event=all_events.append)
     assert ch.events == [
         {"type": "caption", "who": "patient", "text": "kab khulta hai", "final": True},
         {"type": "tool_call", "name": "lab_hours"},
-        {"type": "tool_result", "name": "lab_hours"},
+        {"type": "tool_result", "name": "lab_hours", "status": "ok"},  # never the result's values
         {"type": "caption", "who": "agent", "text": "Saat baje", "final": False},
         {"type": "turn_complete"},
     ]

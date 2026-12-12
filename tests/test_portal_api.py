@@ -224,8 +224,10 @@ def test_sweep_fails_calls_stuck_over_15_min(env):
     call(env, "old", "in_progress", startedAt=old)
     call(env, "fresh", "in_progress", startedAt=fresh)
     call(env, "done", "completed", startedAt=old)
+    report(env, "call_scheduled")
     assert env.c.post("/tasks/sweep", headers=H("oidc")).json() == {"swept": 1}
     assert [status_of(env, "calls", i) for i in ("old", "fresh", "done")] == ["failed", "in_progress", "completed"]
+    assert status_of(env, "reports", "r1") == "called"  # the patient had joined
     assert env.published == ["old"]
     env.c.post("/tasks/sweep", headers=H("oidc"))
     assert env.published == ["old"]  # once

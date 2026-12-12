@@ -20,9 +20,10 @@ P = "demo-medsense"
 
 
 def test_counts_and_languages():
-    assert len(data.PATIENTS) == 15 and len(data.PDFS) == 15
+    assert len(data.PATIENTS) == 20 and len(data.PDFS) == 20
     assert {p["preferredLanguage"] for p in data.PATIENTS} <= set(LANGUAGES)
-    assert Counter(p["group"] for p in data.PATIENTS) == {"english": 5, "hinglish": 5, "second": 5}
+    assert Counter(p["group"] for p in data.PATIENTS) == {"english": 5, "hinglish": 5, "second": 5, "malayalam": 5}
+    assert {p["preferredLanguage"] for p in data.PATIENTS if p["group"] == "malayalam"} == {"ml"}
     assert all(re.fullmatch(r"\+91 00000 000\d\d", p["phone"]) for p in data.PATIENTS)
     assert all(1950 <= p["yearOfBirth"] <= 2004 for p in data.PATIENTS)
 
@@ -56,7 +57,7 @@ def test_thresholds_valid():
 
 
 def test_pdfs():
-    assert len(list(PDF_DIR.glob("*.pdf"))) == 15
+    assert len(list(PDF_DIR.glob("*.pdf"))) == 20
     pages = {}
     for r in data.PDFS:
         rd = PdfReader(PDF_DIR / r["file"])
@@ -74,15 +75,19 @@ def test_pdfs():
             row = " ".join(lines[i:i + 3] if r["layout"] == "two-column" else lines[i:i + 1])  # this test's own row
             for want in (t["value"], t["unit"], ref_text(t)):
                 assert want in row, (r["file"], t["name"], want, row)
-    assert sorted(pages.values()) == [1] * 14 + [2]
+    assert sorted(pages.values()) == [1] * 19 + [2]
     assert {r["layout"] for r in data.PDFS} == {"table", "two-column", "list", "scan"}
 
 
 def test_slots():
     slots = load.make_slots()
-    assert len(slots) == 20 and {s["type"] for s in slots} <= {"book_retest", "home_collection"}
+    assert len(slots) == 40 and {s["type"] for s in slots} <= {"book_retest", "home_collection"}
     assert {s["capacity"] for s in slots} <= {1, 2, 3} and any(s["booked"] == s["capacity"] for s in slots)
-    assert len({s["start"].date() for s in slots}) == 5 and all(s["start"].weekday() < 5 for s in slots)
+    assert len({s["start"].date() for s in slots}) == 10 and all(s["start"].weekday() < 5 for s in slots)
+    # ids carry the date: a later rerun keeps the days it shares and adds new ones
+    sat, mon = (load.datetime.date(2026, 12, d) for d in (12, 14))
+    a, b = ({s["id"] for s in load.make_slots(d)} for d in (sat, mon))
+    assert len(a & b) == 36 and len(b - a) == 4
 
 
 def test_load_refuses_bad_targets(monkeypatch):
@@ -170,15 +175,15 @@ def emulators(db, monkeypatch, tmp_path):
 
 def test_load_into_emulators_is_idempotent(db, emulators):
     first = load.main(["--project", P])
-    assert first == {"labs": 1, "patients": 15, "slots": 20, "users": 3}
+    assert first == {"labs": 1, "patients": 20, "slots": 40, "users": 3}
     assert db.collection("labs").document(data.LAB_ID).get().to_dict()["timezone"] == "Asia/Kolkata"
-    assert len(list(db.collection("patients").stream())) == 15
-    assert len(list(db.collection("slots").stream())) == 20
-    users = httpx.post(f"http://{emulators}/identitytoolkit.googleapis.com/v1/projects/{P}/accounts:query",
+    assert len(list(db.collection("patients").stream())) == 20
+    assert len(list(db.collection("slots").stream())) == 40
+    users =httpx.post(f"http://{emulators}/identitytoolkit.googleapis.com/v1/projects/{P}/accounts:query",
                        headers={"Authorization": "Bearer owner"}, json={}).json()["userInfo"]
     claims = sorted((json.loads(u["customAttributes"])["role"], json.loads(u["customAttributes"])["labId"], u["email"])
                     for u in users)
     assert claims == [("manager", data.LAB_ID, "manager@example.com"), ("staff", data.LAB_ID, "staff@example.com"),
                       ("supervisor", data.LAB_ID, "supervisor@example.com")]
     assert load.main(["--project", P]) == {"labs": 0, "patients": 0, "slots": 0, "users": 0}
-    assert len(list(db.collection("slots").stream())) == 20
+    assert len(list(db.collection("slots").stream())) == 40

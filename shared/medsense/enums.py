@@ -59,5 +59,5 @@ class EscalationStatus(StrEnum):
     resolved = "resolved"
 
 
-# en-hi is English and Hindi as one setting, so Hinglish works
-LANGUAGES = ("en-hi", "ta")
+# en-hi is English and Hindi as one setting, so Hinglish works; ml is Malayalam with Manglish the same way
+LANGUAGES = ("en-hi", "ta", "ml")

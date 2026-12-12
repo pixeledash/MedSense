@@ -18,10 +18,10 @@ from google.adk.events.event import Event
 from google.cloud import firestore
 from google.genai import types
 
-from call_session import CLOSE_TIMEOUT_S, VAD_SILENCE_MS, run_call
+from call_session import CLOSE_TIMEOUT_S, VAD, run_call
 from call_tools import CallContext, make_call_tools
 from channel import ChannelClosed
-from medsense.enums import LANGUAGES, CallStatus
+from medsense.enums import LANGUAGES, CallStatus, ReportStatus
 from medsense.events import log_event
 from medsense.store import _NEXT
 from prompt import build_prompt
@@ -193,15 +193,16 @@ def add_usage(usage: dict, event: Event) -> None:
 
 
 @firestore.transactional
-def _end(txn, ref, status: CallStatus, fields: dict) -> bool:
-    """in_progress -> status with the end fields, in one write. False, writing nothing, when someone else (the sweep)
-    has already ended the call: they publish it."""
+def _end(txn, ref, report_ref, status: CallStatus, fields: dict) -> bool:
+    """in_progress -> status with the end fields, and the report -> called, in one write. False, writing nothing,
+    when someone else (the sweep) has already ended the call: they publish it."""
     snap = ref.get(transaction=txn)
     if not snap.exists or snap.to_dict().get("status") != CallStatus.in_progress:
         return False
     if status not in _NEXT[CallStatus.in_progress]:
         raise ValueError(f"in_progress -> {status} is not allowed")
     txn.update(ref, {"status": status.value, "updatedAt": firestore.SERVER_TIMESTAMP, **fields})
+    txn.update(report_ref, {"status": ReportStatus.called.value, "updatedAt": firestore.SERVER_TIMESTAMP})
     return True
 
 
@@ -226,7 +227,7 @@ def finish(ctx: CallContext, reason: str, rec: Recorder, latency: list, usage: d
             fields["recordingUri"] = f"gs://{os.environ['BUCKET']}/{folder}"  # patient.wav and agent.wav
     except Exception as e:
         log("recording_not_saved", callId=ctx.call_id, error=type(e).__name__)
-    if not _end(db.transaction(), ref, status, fields):
+    if not _end(db.transaction(), ref, db.collection("reports").document(ctx.report["id"]), status, fields):
         log("call_already_ended", callId=ctx.call_id)
         return
     try:  # before the slow metric inserts, so the sweep has the shortest window to publish it too
@@ -261,11 +262,12 @@ async def call(ws: WebSocket):
     rec, usage = Recorder(lambda: ctx.consent is True), {}
 
     def on_event(event: Event) -> None:
+        ctx.hear(event)
         rec.event(event)
         add_usage(usage, event)
 
     channel, t0 = BrowserChannel(ws, ctx.call_id), time.monotonic()
-    log("call_started", callId=ctx.call_id, model=MODEL, vadSilenceMs=VAD_SILENCE_MS)
+    log("call_started", callId=ctx.call_id, model=MODEL, vad=VAD)
     try:
         reason = await run_call(channel, agent, on_event, rec.caller_audio, lambda: ctx.must_end)
     except Exception as e:  # setup failed (runner, session): the call is in progress, so it still ends, once

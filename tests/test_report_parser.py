@@ -676,7 +676,7 @@ def test_the_value_check_never_fires_on_the_seed_answer_key():
         tests = [{k: t[k] for k in ("name", "value", "unit", "refLow", "refHigh")} for t in p["tests"]]
         rows += len(tests)
         fired += build_report({"tests": tests}, LAB, text)["reviewReason"] is not None
-    assert (fired, rows) == (0, 61)  # the 15th report is a scan, exempt
+    assert (fired, rows) == (0, 80)  # the scan report (r14) is exempt
 
 
 def test_short_names_do_not_cut_a_neighbours_window():

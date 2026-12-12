@@ -334,7 +334,7 @@ def test_recording_starts_after_consent(env):
 
 
 def test_tab_close_ends_once_as_failed(env):
-    with live(*GREETING, hear(), tool("record_consent", given=True), said("agent", "Thank you"),
+    with live(*GREETING, hear(), said("patient", "haan ji"), tool("record_consent", given=True), said("agent", "Thank you"),
               hear(), said("patient", "mera saal")), connect() as ws:
         start(ws)
         ws.send_bytes(b"\7\0")
@@ -352,7 +352,7 @@ def test_tab_close_ends_once_as_failed(env):
 
 # ---- ending ----------------------------------------------------------------------------------------
 def test_goodbye_is_not_cut_when_must_end_flips_during_a_turn(env):
-    with live(*GREETING, hear(), tool("record_consent", given=False), 0.3, audio(b"\4\0"), 0.3, audio(b"\5\0"),
+    with live(*GREETING, hear(), said("patient", "nahin"), tool("record_consent", given=False), 0.3, audio(b"\4\0"), 0.3, audio(b"\5\0"),
               TURN_END, audio(b"\6\0")), connect() as ws:
         start(ws)
         ws.send_bytes(b"\7\0")
@@ -367,7 +367,7 @@ def test_goodbye_is_not_cut_when_must_end_flips_during_a_turn(env):
 def test_must_end_forces_close_within_20s(env, monkeypatch):
     assert call_session.GOODBYE_S == 20
     monkeypatch.setattr(call_session, "GOODBYE_S", 0.3)
-    with live(*GREETING, hear(), tool("record_consent", given=False), audio(b"\4\0")), connect() as ws:
+    with live(*GREETING, hear(), said("patient", "nahin"), tool("record_consent", given=False), audio(b"\4\0")), connect() as ws:
         start(ws)
         ws.send_bytes(b"\7\0")
         pcm, events, code = to_the_end(ws)  # the model never ends its turn
@@ -377,7 +377,7 @@ def test_must_end_forces_close_within_20s(env, monkeypatch):
 
 
 def test_escalated_call_ends_escalated(env):
-    with live(*GREETING, hear(), tool("record_consent", given=True), tool("verify_identity", year_of_birth=1985),
+    with live(*GREETING, hear(), said("patient", "haan ji"), tool("record_consent", given=True), tool("verify_identity", year_of_birth=1985),
               tool("escalate_to_human", reason="distress"), tool("end_call", status="completed"), TURN_END), \
             connect() as ws:
         start(ws)
@@ -390,15 +390,15 @@ def test_escalated_call_ends_escalated(env):
 
 
 @pytest.mark.parametrize("steps,want", [
-    ([tool("record_consent", given=True), tool("verify_identity", year_of_birth=1985),
+    ([said("patient", "haan ji"), tool("record_consent", given=True), tool("verify_identity", year_of_birth=1985),
       tool("end_call", status="completed"), TURN_END], "completed"),
-    ([tool("record_consent", given=True), tool("verify_identity", year_of_birth=1985),
+    ([said("patient", "haan ji"), tool("record_consent", given=True), tool("verify_identity", year_of_birth=1985),
       tool("end_call", status="failed"), TURN_END], "failed"),
-    ([tool("record_consent", given=True), tool("end_call", status="completed"), TURN_END], "failed"),  # not verified
-    ([tool("record_consent", given=True), tool("escalate_to_human", reason="asked_for_human"),
+    ([said("patient", "haan ji"), tool("record_consent", given=True), tool("end_call", status="completed"), TURN_END], "failed"),  # not verified
+    ([said("patient", "haan ji"), tool("record_consent", given=True), tool("escalate_to_human", reason="asked_for_human"),
       tool("end_call", status="completed"), TURN_END], "escalated"),
-    ([tool("record_consent", given=True), tool("verify_identity", year_of_birth=1985)], "failed"),  # dropped
-    ([tool("record_consent", given=True), tool("escalate_to_human", reason="emergency")], "escalated"),  # dropped
+    ([said("patient", "haan ji"), tool("record_consent", given=True), tool("verify_identity", year_of_birth=1985)], "failed"),  # dropped
+    ([said("patient", "haan ji"), tool("record_consent", given=True), tool("escalate_to_human", reason="emergency")], "escalated"),  # dropped
 ], ids=["completed", "model_says_failed", "unverified", "escalated", "dropped", "dropped_escalated"])
 def test_final_status(env, steps, want):
     with live(*GREETING, hear(), *steps), connect() as ws:
@@ -411,11 +411,12 @@ def test_final_status(env, steps, want):
             ws.close()
         ended(env)
     assert call_doc(env)["status"] == want and env.published == [CALL]
+    assert env.db.collection("reports").document("r1").get().get("status") == "called"  # the patient joined
 
 
 def test_time_limit_ends_as_failed(env, monkeypatch):
     monkeypatch.setattr(call_session, "MAX_CALL_S", 0.5)
-    with live(*GREETING, hear(), tool("record_consent", given=True), tool("verify_identity", year_of_birth=1985)), \
+    with live(*GREETING, hear(), said("patient", "haan ji"), tool("record_consent", given=True), tool("verify_identity", year_of_birth=1985)), \
             connect() as ws:
         start(ws)
         ws.send_bytes(b"\7\0")
@@ -454,7 +455,7 @@ def test_call_ended_elsewhere_is_not_published_again(env, capsys):
 
 
 def test_end_status_does_not_depend_on_the_event_stream(env):
-    with live(*GREETING, hear(), tool("record_consent", given=True), tool("verify_identity", year_of_birth=1985),
+    with live(*GREETING, hear(), said("patient", "haan ji"), tool("record_consent", given=True), tool("verify_identity", year_of_birth=1985),
               ("quiet_tool", "end_call", {"status": "completed"}), TURN_END), connect() as ws:
         start(ws)
         ws.send_bytes(b"\7\0")
@@ -477,7 +478,7 @@ def test_transcript_is_saved_even_when_the_audio_upload_fails(env, monkeypatch):
         env.bucket[path] = (body, kind)
 
     monkeypatch.setattr(call_agent.deps, "put", put)
-    with live(*GREETING, hear(), tool("record_consent", given=True), said("agent", "Thank you")), connect() as ws:
+    with live(*GREETING, hear(), said("patient", "haan ji"), tool("record_consent", given=True), said("agent", "Thank you")), connect() as ws:
         start(ws)
         ws.send_bytes(b"\7\0")
         until(ws, "caption")
@@ -521,7 +522,7 @@ def usage_event():
 
 
 def test_latency_usage_and_metrics_are_stored_without_personal_data(env, capsys, caplog):
-    with live(*GREETING, usage_event(), hear(), tool("record_consent", given=True), said("patient", "Mera naam " + NAME),
+    with live(*GREETING, usage_event(), hear(), said("patient", "haan ji"), tool("record_consent", given=True), said("patient", "Mera naam " + NAME),
               tool("verify_identity", year_of_birth=1985), said("agent", "Thank you " + NAME), usage_event(),
               tool("end_call", status="completed"), TURN_END), connect() as ws:
         ws.send_json(join())

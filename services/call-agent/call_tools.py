@@ -25,6 +25,24 @@ _SLOT_TYPES = {"book_retest", "home_collection"}
 _REASONS = {"asked_for_human", "distress", "emergency"}
 MAX_SLOTS = 5
 MAX_REASON = 200
+# A consent answer counts only if the caller's own words hold it: in a noisy room the model took other people's
+# speech as a yes (docs/latency.md, noise). shortcut: a word list for en, hi, ta and ml (native script and
+# romanized); extend it with each new call language.
+YES = {"yes", "yeah", "yep", "yup", "ok", "okay", "sure", "fine", "alright", "agree", "haan", "han", "ji", "jee",
+       "theek", "thik", "chalega", "bilkul", "हाँ", "हां", "हा", "जी", "ठीक", "चलेगा", "बिल्कुल",
+       "aamam", "amam", "sari", "ஆமாம்", "ஆமா", "சரி",
+       "athe", "aathe", "athey", "sheri", "shari", "seri", "uvvu", "sammatham", "kuzhappamilla", "theerchayayum", "അതെ", "അതേ",
+       "ശരി", "ഉവ്വ്", "സമ്മതം", "ഓക്കെ", "ഓക്കേ", "കുഴപ്പമില്ല", "തീർച്ചയായും",
+       # "no problem" said as two words ends in the "no" word illa: the first word must count as a yes too
+       "kuzhappam", "prashnam", "prashnamilla", "കുഴപ്പം", "പ്രശ്നം", "പ്രശ്നമില്ല"}
+NO = {"no", "nope", "nah", "don't", "dont", "refuse", "nahi", "nahin", "mat", "na", "नहीं", "नही", "मत", "ना",
+      "illai", "venda", "vendam", "இல்லை", "வேண்டாம்", "வேண்டா",
+      "illa", "pattilla", "ഇല്ല", "വേണ്ട", "പറ്റില്ല"}
+MAX_UNHEARD = 2  # wrong years not in the caller's words that use no attempt; capped, so never a way round the limit
+
+
+def _words(text: str) -> set[str]:
+    return {w.strip(".,!?;:।\"'()-") for w in text.lower().split()}
 
 
 @dataclass
@@ -44,10 +62,19 @@ class CallContext:
     offered: set = field(default_factory=set)  # slot ids list_slots returned in this call
     held: dict = field(default_factory=dict)  # slot type -> slot id held in this call
     model: str = "gemini-3.8-live"
+    heard: str = ""  # the caller's transcribed words since the agent's last full turn: what they are answering with
+    unheard: int = 0  # wrong years that were not in those words
     created_by: dict = field(init=False)
 
     def __post_init__(self):
         self.created_by = {"agent": "call-agent", "model": self.model}
+
+    def hear(self, event) -> None:
+        """Called with every event of the call, in order, before the tools of a later event run."""
+        if (t := event.input_transcription) and t.text:
+            self.heard += " " + t.text  # partial and final pieces both: only which words are present matters
+        if event.turn_complete:
+            self.heard = ""
 
 
 def _refuse(why, final=False):
@@ -88,6 +115,9 @@ def make_call_tools(ctx: CallContext, db) -> list[FunctionTool]:
             return _refuse(_ENDED, True)
         if ctx.consent is not None:
             return _refuse("Consent is already recorded.", True)
+        if not _words(ctx.heard) & (YES if given is True else NO):
+            return {"status": "unclear", "guidance": "You did not hear a clear yes or no from the patient. Nothing "
+                    "was recorded. Ask again, briefly, if it is okay to continue."}
         ctx.consent = given is True  # only a real True counts: "no", 1 or None are not consent
         if ctx.consent:
             return {"status": "ok", "guidance": "Thank them and ask for their year of birth."}
@@ -112,6 +142,10 @@ def make_call_tools(ctx: CallContext, db) -> list[FunctionTool]:
         if year_of_birth == ctx.patient["yearOfBirth"]:
             ctx.verified = True
             return {"status": "ok", "name": ctx.patient["name"], "guidance": "Identity confirmed. Greet them by name."}
+        if str(year_of_birth) not in ctx.heard and ctx.unheard < MAX_UNHEARD:
+            ctx.unheard += 1
+            return {"status": "unclear", "guidance": "You did not hear that year from the patient. Ask them to say "
+                    "their year of birth again."}
         ctx.attempts += 1
         if ctx.attempts >= max_attempts:
             ctx.must_end = True
@@ -201,7 +235,7 @@ def make_call_tools(ctx: CallContext, db) -> list[FunctionTool]:
         return {"status": "ok", "guidance": "Say a staff member will contact them soon."}
 
     def set_preferred_language(lang: str) -> dict:
-        """Switch the call language. lang is en-hi (English and Hindi) or ta (Tamil)."""
+        """Switch the call language. lang is en-hi (English and Hindi), ta (Tamil) or ml (Malayalam, including Manglish)."""
         if ctx.ended:
             return _refuse(_ENDED, True)
         if lang not in LANGUAGES:
