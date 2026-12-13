@@ -215,6 +215,7 @@ button.rowbtn:hover { background: none; color: var(--accent); text-decoration-co
 .li.s-ringing .dot { background: var(--accent); animation: pulse 1.4s ease-out infinite; }
 .li.s-in_progress .dot { background: var(--ink); }
 .li .who { flex: 1; font-weight: 600; }
+.li .who .muted { display: block; font-size: 13px; font-weight: 400; }
 .li.s-ringing .st { color: var(--accent); font-weight: 600; }
 .li.s-escalated .st { color: var(--crit); font-weight: 800; }
 .li.s-no_answer .st, .li.s-failed .st, .li .m { color: var(--muted); }
@@ -339,6 +340,9 @@ button.tg-date:hover { background: var(--sel); }
 .sw { display: inline-block; width: 14px; height: 14px; background: var(--b); box-shadow: inset 3px 0 0 var(--e); }
 .sw.svc-book_retest { --b: #E3ECF5; --e: var(--accent); }
 .sw.full { --b: #ECEEF1; --e: var(--axis); }
+/* Needs staff: a booking in the block was not reached, not told, or can't make it. A small amber corner, the "needs a check" colour. */
+.blk.att::after, .sw.att::after { content: ''; position: absolute; right: 0; bottom: 0; border: 5px solid transparent; border-right-color: var(--unk-edge); border-bottom-color: var(--unk-edge); }
+.sw.att { position: relative; box-shadow: inset 0 0 0 1px var(--line); }
 
 /* Panel contents. */
 .ents { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
@@ -349,6 +353,8 @@ button.tg-date:hover { background: var(--sel); }
 .ent .row { align-items: center; }
 .ent[draggable='true'] { cursor: grab; }
 .ent .grip { color: var(--muted); margin-right: 6px; }
+.ent-call { flex-basis: 100%; }
+.ent-call .note { margin-top: 0; }
 .chip.st-waiting { border-color: var(--accent); color: var(--accent); background: #fff; }
 .chip.st-todo { background: var(--ink); color: #fff; }
 .chip.st-done { border-color: var(--axis); color: var(--muted); }

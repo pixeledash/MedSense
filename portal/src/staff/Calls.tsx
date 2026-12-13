@@ -2,11 +2,12 @@ import { useEffect, useState } from 'react'
 import QRCode from 'qrcode'
 import { call, when } from './backend'
 import type { Doc } from './backend'
+import { UPDATE_TEXT, callTime, updateView } from './UpdateCall'
 import { Err, LIVE, Loading, clock, hhmm, patientName, stamp, useAction, useApp, useCollection, useDoc, useNow } from './ui'
 
 export const CALL_TEXT: Record<string, string> = {
   scheduled: 'Scheduled', ringing: 'Ringing', in_progress: 'In progress', completed: 'Completed',
-  no_answer: 'No answer', failed: 'Failed', escalated: 'Escalated',
+  no_answer: 'No answer', failed: 'Failed', escalated: 'Escalated', cancelled: 'Cancelled',
 }
 const ENDED = ['completed', 'escalated', 'failed', 'no_answer']
 const LANG: Record<string, string> = { 'en-hi': 'English/Hindi', ta: 'Tamil', ml: 'Malayalam' }
@@ -83,6 +84,11 @@ function Detail({ c, onBack }: { c: Doc; onBack: () => void }) {
   const link = useDoc(ringing ? ['calls', c.id, 'private', 'link'] : null)
   const ended = ENDED.includes(c.status)
   const out = useDoc(ended ? ['calls', c.id, 'outcome', 'final'] : null)
+  const booking = c.purpose === 'booking'
+  const act = useCollection('actions').docs?.find((x) => x.id === c.actionId)
+  const calls = useCollection('calls').docs
+  const slots = useCollection('slots').docs
+  const v = act && updateView(act, calls, slots, now)
   const url = joinUrlOk(link?.joinUrl) ? link!.joinUrl : ''
   const lang = LANG[patients[c.patientId]?.preferredLanguage]
   const copy = () => (navigator.clipboard?.writeText(url) ?? Promise.reject()).then(
@@ -93,7 +99,7 @@ function Detail({ c, onBack }: { c: Doc; onBack: () => void }) {
       <div className="chd">
         <h2 id="cd">{patientName(patients, c.patientId)}</h2>
         <span className="muted">
-          {[lang, `attempt ${c.attempt ?? 1}`, c.scheduledAt && `scheduled ${stamp(c.scheduledAt)}`].filter(Boolean).join(' · ')}
+          {[c.purpose === 'booking' && 'Booking update', lang, `attempt ${c.attempt ?? 1}`, c.scheduledAt && `scheduled ${stamp(c.scheduledAt)}`].filter(Boolean).join(' · ')}
           {c.reportId && <> · <button className="link" onClick={() => goto('Reports', c.reportId)}>Open report</button></>}
         </span>
       </div>
@@ -118,12 +124,17 @@ function Detail({ c, onBack }: { c: Doc; onBack: () => void }) {
       )}
       {c.status === 'in_progress' && <p className="lead rule">The patient is on the call. The summary appears here when it ends.</p>}
       {c.status === 'scheduled' && <p className="lead rule">The call rings at {stamp(c.scheduledAt) || 'the next free slot'}. The join link appears then.</p>}
+      {ended && booking && v && (
+        <dl className="outcome rule">
+          <dt>{act.update?.callId === c.id ? 'Result' : 'Booking now'}</dt><dd>{UPDATE_TEXT[v.state].replace('{time}', callTime(v.at, now))}</dd>
+        </dl>
+      )}
       {ended && out === undefined && <div className="skeleton" aria-busy="true"><span className="sr">Loading the outcome</span><i /><i /></div>}
       {out && (
         <dl className="outcome rule">
           <dt>Summary</dt><dd className="summary">{String(out.summary ?? '')}</dd>
           <dt>Sentiment</dt><dd>{String(out.sentiment ?? '')}{out.feedbackScore != null && `, score ${out.feedbackScore} of 5`}</dd>
-          <dt>Requests</dt><dd>{(out.requests ?? []).length ? <ul>{(out.requests as unknown[]).map((r, i) => <li key={i}>{String(r)}</li>)}</ul> : 'None'}</dd>
+          {!booking && <><dt>Requests</dt><dd>{(out.requests ?? []).length ? <ul>{(out.requests as unknown[]).map((r, i) => <li key={i}>{String(r)}</li>)}</ul> : 'None'}</dd></>}
           <dt>Safety flags</dt>
           <dd>{(out.safetyFlags ?? []).length ? <ul className="flags">{(out.safetyFlags as unknown[]).map((r, i) => <li key={i}><strong>Flag:</strong> {String(r)}</li>)}</ul> : 'None'}</dd>
         </dl>
@@ -165,7 +176,7 @@ export function Calls() {
                   <button key={c.id} className={`li s-${c.status}`} aria-current={c.id === current.id ? 'true' : undefined}
                     onClick={() => { setSel(c.id); setPicked(true) }}>
                     <span className="dot" aria-hidden="true" />
-                    <span className="who">{patientName(patients, c.patientId)}</span>{' '}
+                    <span className="who">{patientName(patients, c.patientId)}{c.purpose === 'booking' && <span className="muted"> Booking update</span>}</span>{' '}
                     <span className="st">{c.status === 'scheduled' ? ((c.attempt ?? 1) > 1 ? `retry ${c.attempt}` : '') : CALL_TEXT[c.status] ?? c.status}</span>{' '}
                     <span className="m">{LIVE.includes(c.status) ? clock(c.status === 'ringing' ? c.updatedAt : c.startedAt ?? c.updatedAt, now) : stamp(c.endedAt ?? c.scheduledAt)}</span>
                   </button>

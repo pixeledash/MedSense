@@ -27,6 +27,7 @@ class CallStatus(StrEnum):
     no_answer = "no_answer"
     failed = "failed"
     escalated = "escalated"
+    cancelled = "cancelled"
 
 
 class ActionType(StrEnum):

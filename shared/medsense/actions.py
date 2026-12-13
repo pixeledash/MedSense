@@ -183,3 +183,31 @@ def _execute(txn, ref, by):
 
 def execute_action(db, action_id, *, by="system") -> None:
     _execute(db.transaction(), db.collection("actions").document(action_id), by)
+
+
+UPDATE_STATUSES = ("scheduled", "told", "not_reached", "not_told", "cant_make_it", "not_called")
+
+
+def end_update(txn, act_ref, call_id: str, status: str, slot_id: str | None = None, allowed=("scheduled",)) -> bool:
+    """Record how a booking-update call ended, inside the caller's transaction. Only the call the action still waits on may write,
+    and only from a status in `allowed`."""
+    if status not in UPDATE_STATUSES:
+        raise ValueError(f"unknown update status {status}")
+    act = act_ref.get(transaction=txn)
+    u = (act.to_dict() or {}).get("update") or {} if act.exists else {}
+    if u.get("callId") != call_id or u.get("status") not in allowed:
+        return False
+    fields = {"update.status": status, "update.at": _now(), "update.by": "call"}
+    if slot_id:
+        fields["update.slotId"] = slot_id
+    txn.update(act_ref, fields)
+    return True
+
+
+@firestore.transactional
+def _end_update(txn, *args):
+    return end_update(txn, *args)
+
+
+def end_update_now(db, action_id, call_id, status, slot_id=None, allowed=("scheduled",)) -> bool:
+    return _end_update(db.transaction(), db.collection("actions").document(action_id), call_id, status, slot_id, allowed)

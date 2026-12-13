@@ -8,7 +8,7 @@ import { Calls, CALL_TEXT } from './Calls'
 import { Escalations } from './Escalations'
 import { Reports } from './Reports'
 import { Today } from './Today'
-import { AppCtx, ErrorBoundary, LIVE, REACHED, ago, criticalTest, patientName, useApp, useDoc, useLive, useNow } from './ui'
+import { AppCtx, ErrorBoundary, LIVE, REACHED, ago, criticalTest, patientName, reportCalls, useApp, useDoc, useLive, useNow } from './ui'
 import type { Tab } from './ui'
 
 const TABS = { Today, Reports, Calls, Approvals, Calendar, Escalations }
@@ -66,7 +66,7 @@ function Rail({ tab, go, onSignOut }: { tab: Tab; go: (t: Tab) => void; onSignOu
 function CriticalBanner({ tab, go }: { tab: Tab; go: (t: Tab) => void }) {
   const { data, patients } = useApp()
   const now = useNow()
-  const callsOf = (e: Doc) => (data.calls?.docs ?? []).filter((c) => c.id === e.callId || (e.reportId && c.reportId === e.reportId))
+  const callsOf = (e: Doc) => reportCalls(data.calls?.docs ?? []).filter((c) => c.id === e.callId || (e.reportId && c.reportId === e.reportId))
   const reachedFor = (e: Doc) => callsOf(e).some((c) => REACHED.includes(c.status))
   // Not yet reached first, then the oldest: that is the one someone has to act on.
   const crit = (data.escalations?.docs ?? []).filter((e) => e.status === 'open' && e.reason === 'critical_value')

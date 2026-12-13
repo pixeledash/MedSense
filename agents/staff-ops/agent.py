@@ -136,6 +136,8 @@ def query_calls(status: str | None = None, has_critical: bool | None = None, sin
     rows = []
     for s in q.order_by("scheduledAt", direction="DESCENDING").stream():
         c = s.to_dict()
+        if c.get("purpose") == "booking":
+            continue  # booking update calls are not report calls
         crit = (_get(db, "reports", c.get("reportId"), lab) or {}).get("hasCritical")
         crit = crit if isinstance(crit, bool) else None  # None = unknown
         if has_critical is None or crit is None or crit == has_critical:

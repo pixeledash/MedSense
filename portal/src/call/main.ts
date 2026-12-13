@@ -26,6 +26,13 @@ const link = new URLSearchParams(location.hash.slice(1))
 const callId = link.get('c')
 const token = link.get('t')
 history.replaceState(null, '', location.pathname + location.search) // the token stays in memory only
+if (link.get('k') === 'b') {
+  // A booking update call (k=b). Fixed text only: the link carries no patient data. Any other k is a report call.
+  document.title = 'Booking call · MedSense'
+  document.querySelector('.bar span')!.textContent = 'Booking call'
+  document.querySelector('h1')!.textContent = 'About your booking'
+  document.querySelector('.intro')!.textContent = 'An AI assistant from your lab will confirm the day and time of your booking.'
+}
 
 let stop = () => {}
 

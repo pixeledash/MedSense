@@ -168,3 +168,9 @@ def test_unknown_critical_status_is_null_and_never_hidden(ops, db):
     assert rows["c6"] is None and rows["c7"] is None and rows["c8"] is None and rows["c2"] is True
     assert {"c3", "c6", "c7", "c8"} <= ids(agent.query_calls(has_critical=False)) and "c2" not in ids(agent.query_calls(has_critical=False))
     assert {"c2", "c6", "c7", "c8"} <= ids(agent.query_calls(has_critical=True)) and "c3" not in ids(agent.query_calls(has_critical=True))
+
+
+def test_query_calls_leaves_out_booking_calls(ops, db):
+    db.collection("calls").document("b1").set({"labId": "lab1", "reportId": "r-c2", "patientId": "p-lab1", "status": "completed",
+                                               "scheduledAt": NOW, "purpose": "booking", "actionId": "a1"})
+    assert ids(agent.query_calls()) == {"c1", "c2", "c3"}

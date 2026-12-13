@@ -406,3 +406,21 @@ def test_metrics_events(seeded, env):
     assert (o["sentiment"], o["feedback_score"], o["actions_proposed"], o["actions_executed"], o["escalations"]) == (
         "positive", 5, 1, 1, 1)
     assert all(isinstance(v, (str, int, type(None))) for v in o.values())
+
+
+def _booking(db):
+    db.collection("calls").document(CALL).update({"purpose": "booking", "actionId": "a1"})
+
+
+def test_booking_call_creates_no_actions(seeded):
+    _booking(seeded)
+    run(seeded, fake(lambda t: (ok(t), t["create_action"]("book_retest"), t["update_language"]("ta"))))
+    assert docs(seeded, "actions") == {} and outcome(seeded).exists
+    assert seeded.collection("patients").document("p1").get().to_dict()["preferredLanguage"] == "en-hi"
+
+
+def test_booking_call_backstop_still_escalates(seeded):
+    _booking(seeded)
+    turns = TRANSCRIPT + [{"role": "patient", "text": "I have chest pain", "ts": 5}]
+    run(seeded, fake(ok), turns)
+    assert any(e["reason"] == "emergency" for e in docs(seeded, "escalations").values())

@@ -3,8 +3,8 @@ from google.cloud import firestore
 from .enums import CallStatus
 
 _NEXT = {
-    "scheduled": {"ringing"},
-    "ringing": {"in_progress", "scheduled", "no_answer"},  # scheduled = retry
+    "scheduled": {"ringing", "cancelled"},
+    "ringing": {"in_progress", "scheduled", "no_answer", "cancelled"},  # scheduled = retry
     "in_progress": {"completed", "failed", "escalated"},
 }
 

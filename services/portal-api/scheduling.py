@@ -6,14 +6,16 @@ from zoneinfo import ZoneInfo
 
 from google.cloud import firestore
 
+from medsense.actions import _BOOKING, end_update_now
 from medsense.enums import CallStatus
 from medsense.events import log_event
 from medsense.store import _NEXT
 
 log = logging.getLogger(__name__)
-TERMINAL = {"completed", "failed", "escalated", "no_answer"}
+TERMINAL = {"completed", "failed", "escalated", "no_answer", "cancelled"}
 STUCK_AFTER = timedelta(minutes=15)
 LINK_TTL = timedelta(hours=24)
+TOO_SOON = timedelta(hours=2)  # a booking update call closer than this to the slot is unlikely to help
 
 
 class Refused(Exception):
@@ -101,8 +103,80 @@ def schedule_report(db, enqueue, base_url, report_id, lab_id, uid, confirm_unkno
     return cid
 
 
+@firestore.transactional
+def _update_call(txn, db, aref, lab_id, lab, uid, want_call, now, token, base_url):
+    snap = aref.get(transaction=txn)
+    if not snap.exists:
+        raise Refused(404, "not found")
+    a = snap.to_dict()
+    if a.get("labId") != lab_id:
+        raise Refused(403, "forbidden")
+    if (a.get("type") not in _BOOKING or a.get("status") not in ("approved", "executed")
+            or a.get("seatHeld") is not True or not a.get("slotId")):
+        raise Refused(409, "only an approved, upcoming booking gets an update call")
+    slot = db.collection("slots").document(a["slotId"]).get(transaction=txn)
+    if not slot.exists or slot.get("start") <= now:
+        raise Refused(409, "only an approved, upcoming booking gets an update call")
+    cid = (a.get("update") or {}).get("callId")
+    cref = db.collection("calls").document(cid) if cid else None
+    call = (cref.get(transaction=txn).to_dict() or {}) if cref else {}
+    status = call.get("status")
+    if status == "in_progress":  # the patient is on it: change nothing
+        return {"update": "in_call", "callAt": None}, None
+    waiting = CallStatus.cancelled in _NEXT.get(status, ())  # scheduled or ringing
+    ts = firestore.SERVER_TIMESTAMP
+    if want_call:
+        if waiting:
+            # a lost or late start task fires at once, so a past scheduledAt understates how close the slot is
+            at = max(call["scheduledAt"], now) if status == "scheduled" else now
+        elif not lab.get("callingWindow") or not lab.get("timezone"):
+            raise Refused(409, "lab has no calling window")
+        else:
+            at = next_call_time(now, lab["callingWindow"], lab["timezone"])
+    if not want_call or slot.get("start") - at < TOO_SOON:
+        if waiting:  # so the patient never gets a call staff turned down
+            txn.update(cref, {"status": CallStatus.cancelled.value, "endedAt": ts, "updatedAt": ts})
+        txn.update(aref, {"update": {"status": "not_called", "callId": None, "callAt": None, "slotId": a["slotId"],
+                                     "by": uid, "at": ts}, "updatedAt": ts})
+        return {"update": "too_soon" if want_call else "not_called", "callAt": None}, None
+    more = {}
+    if waiting:  # it reads the booking live when answered, so it tells the current time
+        task = (cid, call["attempt"], False, a)
+        at = call["scheduledAt"]
+    else:
+        seq = a.get("updateSeq", 0) + 1
+        cid = f"call_{aref.id}_u{seq}"
+        if len(cid) > 128:  # the call agent refuses longer call ids
+            raise Refused(409, "booking id too long for a call")
+        cref = db.collection("calls").document(cid)
+        txn.create(cref, {"purpose": "booking", "actionId": aref.id, "reportId": a["reportId"],
+                          "patientId": a["patientId"], "labId": lab_id, "status": "scheduled", "attempt": 1,
+                          "channel": "web", "scheduledAt": at, "createdBy": uid, "createdAt": ts, "updatedAt": ts})
+        txn.set(cref.collection("private").document("link"),
+                {"token": token, "joinUrl": f"{base_url}#c={cid}&t={token}&k=b", "expiresAt": at + LINK_TTL})
+        task, more = (cid, 1, True, a), {"updateSeq": seq}
+    txn.update(aref, {"update": {"status": "scheduled", "callId": cid, "callAt": at, "slotId": a["slotId"],
+                                 "by": uid, "at": ts}, "updatedAt": ts, **more})
+    return {"update": "scheduled", "callAt": at}, task
+
+
+def schedule_update(db, enqueue, base_url, action_id, lab_id, uid, want_call, now) -> dict:
+    """Call or Don't call after staff approve or move a booking. Returns {"update", "callAt"}."""
+    aref = db.collection("actions").document(action_id)
+    out, task = _update_call(db.transaction(), db, aref, lab_id, _lab(db, lab_id), uid, want_call, now,
+                             secrets.token_urlsafe(32), base_url)
+    if task:
+        cid, attempt, created, a = task
+        # Deterministic name, as in schedule_report: a repeat or a reused call cannot double-queue.
+        enqueue(f"start-{cid}-{attempt}", "/tasks/start-call", out["callAt"], {"callId": cid, "attempt": attempt})
+        if created:
+            log_event("booking_call_scheduled", lab_id=lab_id, call_id=cid, report_id=a["reportId"],
+                      action_id=action_id, language=_language(db, a["patientId"]))
+    return out
+
+
 def _ended(db, call_id, c, status):
-    log_event("call_ended", lab_id=c["labId"], call_id=call_id, report_id=c.get("reportId"), status=status,
+    log_event("booking_call_ended" if c.get("purpose") == "booking" else "call_ended", lab_id=c["labId"], call_id=call_id, report_id=c.get("reportId"), status=status,
               duration_s=None, language=_language(db, c["patientId"]) if c.get("patientId") else None)
 
 
@@ -158,6 +232,8 @@ def call_timeout(db, enqueue, call_id, attempt, now) -> str:
                      {"endedAt": firestore.SERVER_TIMESTAMP})
         if done:
             _ended(db, call_id, c, "no_answer")
+            if c.get("purpose") == "booking":
+                end_update_now(db, c["actionId"], call_id, "not_reached")
         return "no_answer" if done else "ignored"
     when = next_call_time(now + timedelta(minutes=lab.get("retryGapMinutes", 2)), lab["callingWindow"], lab["timezone"])
     if not _move(db.transaction(), ref, CallStatus.ringing, attempt, CallStatus.scheduled,
@@ -180,9 +256,12 @@ def sweep(db, publish_ended, now) -> int:
                      {"endedAt": firestore.SERVER_TIMESTAMP, "endedBy": "portal-api-sweep", "endedPublished": False}):
                 n += 1
                 _ended(db, snap.id, c, "failed")
-                # The patient had joined. Display only, so a separate write is fine.
-                db.collection("reports").document(c["reportId"]).update(
-                    {"status": "called", "updatedAt": firestore.SERVER_TIMESTAMP})
+                if c.get("purpose") == "booking":  # never touches the report
+                    end_update_now(db, c["actionId"], snap.id, "not_told")
+                else:
+                    # The patient had joined. Display only, so a separate write is fine.
+                    db.collection("reports").document(c["reportId"]).update(
+                        {"status": "called", "updatedAt": firestore.SERVER_TIMESTAMP})
         except Exception:
             log.warning("sweep: could not fail a call")
     for snap in db.collection("calls").where("endedPublished", "==", False).stream():

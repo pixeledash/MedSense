@@ -1,6 +1,6 @@
 import { call, when } from './backend'
 import type { Doc } from './backend'
-import { ConfirmButton, Err, Loading, REACHED, ago, criticalTest, hhmm, patientName, useAction, useApp, useCollection, useNow } from './ui'
+import { ConfirmButton, Err, Loading, REACHED, ago, criticalTest, hhmm, patientName, reportCalls, useAction, useApp, useCollection, useNow } from './ui'
 
 const REASON: Record<string, string> = {
   critical_value: 'Critical value', asked_for_human: 'Asked for a person', distress: 'Patient distressed',
@@ -19,7 +19,7 @@ function Item({ e, reports, calls, now }: { e: Doc; reports: Doc[]; calls: Doc[]
   const canResolve = e.status === 'open' && (!crit || session.role === 'supervisor')
   const label = REASON[e.reason] ?? String(e.reason)
   const test = crit ? criticalTest(report) : ''
-  const reached = calls.some((c) => (c.id === e.callId || (e.reportId && c.reportId === e.reportId)) && REACHED.includes(c.status))
+  const reached = reportCalls(calls).some((c) => (c.id === e.callId || (e.reportId && c.reportId === e.reportId)) && REACHED.includes(c.status))
   return (
     <li className={crit ? 'esc crit' : 'esc'}>
       <div className="it">
@@ -56,7 +56,7 @@ export function Escalations() {
   const { patients } = useApp()
   const now = useNow()
   const t = (e: Doc) => +(when(e.createdAt) ?? 0)
-  const reached = (e: Doc) => calls.some((c) => (c.id === e.callId || (e.reportId && c.reportId === e.reportId)) && REACHED.includes(c.status))
+  const reached = (e: Doc) => reportCalls(calls).some((c) => (c.id === e.callId || (e.reportId && c.reportId === e.reportId)) && REACHED.includes(c.status))
   const rank = (e: Doc) => (e.reason === 'critical_value' ? (reached(e) ? 1 : 0) : 2)
   // Critical not yet reached first, then other critical, then the rest; oldest first within each.
   const open = (list.docs ?? []).filter((e) => e.status === 'open').sort((a, b) => rank(a) - rank(b) || t(a) - t(b))

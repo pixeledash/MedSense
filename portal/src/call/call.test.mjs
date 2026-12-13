@@ -316,6 +316,21 @@ test('an incomplete link connects nowhere', async () => {
   assert.match(f.status(), /incomplete/)
 })
 
+test('a booking link (k=b) gets the booking heading; any other or no k keeps the report text', async () => {
+  const text = (f) => {
+    const d = f.dom.window.document
+    return [d.title, d.querySelector('.bar span').textContent, d.querySelector('h1').textContent, d.querySelector('.intro').textContent]
+  }
+  const booking = await page({ hash: '#c=call_1&t=tok_SECRET&k=b' })
+  assert.deepEqual(text(booking), ['Booking call · MedSense', 'Booking call', 'About your booking',
+    'An AI assistant from your lab will confirm the day and time of your booking.'])
+  assert.equal(booking.dom.window.location.href, 'https://medsense.example/call.html')
+  const report = ['Lab report call · MedSense', 'Lab report call', 'Your lab report is ready',
+    'An AI assistant from your lab will go through it with you on this call.']
+  for (const hash of ['#c=call_1&t=tok_SECRET', '#c=call_1&t=tok_SECRET&k=r', '#c=call_1&t=tok_SECRET&k=B'])
+    assert.deepEqual(text(await page({ hash })), report, hash)
+})
+
 test('ended stops the microphone at once, lets the goodbye play, then the call is over for good', async () => {
   const f = await page()
   const timer = globalThis.setTimeout

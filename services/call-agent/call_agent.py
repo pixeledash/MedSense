@@ -19,12 +19,13 @@ from google.cloud import firestore
 from google.genai import types
 
 from call_session import CLOSE_TIMEOUT_S, VAD, run_call
-from call_tools import CallContext, make_call_tools
+from call_tools import CallContext, make_booking_tools, make_call_tools
 from channel import ChannelClosed
+from medsense.actions import end_update
 from medsense.enums import LANGUAGES, CallStatus, ReportStatus
 from medsense.events import log_event
 from medsense.store import _NEXT
-from prompt import build_prompt
+from prompt import build_booking_prompt, build_prompt
 from recorder import Recorder
 
 # No /docs or /openapi.json: the service is public. "/healthz" is reserved by Cloud Run's frontend, so use /health.
@@ -142,15 +143,20 @@ def admit(db, call_id: str, token: str) -> tuple[CallContext, Agent] | int:
     if not isinstance(expires, datetime) or expires <= datetime.now(timezone.utc):
         return EXPIRED
     call = ref.get().to_dict() or {}
-    if call.get("status") != CallStatus.ringing:  # early, so a used link never loads the patient
+    if call.get("status") != CallStatus.ringing:  # early, so a used or cancelled link never loads the patient
         return USED
+    booking = call.get("purpose") == "booking"
+    if booking and not (isinstance(call.get("actionId"), str) and call["actionId"]):
+        raise ValueError("booking call without its action")
     patient = _doc(db, "patients", call["patientId"])
     lang = patient.get("preferredLanguage")
     ctx = CallContext(call_id, _doc(db, "labs", call["labId"]), patient, _doc(db, "reports", call["reportId"]),
-                      language=lang if lang in LANGUAGES else "en-hi", model=MODEL)
-    tools = make_call_tools(ctx, db)  # raises unless the call, report, patient and lab belong together
-    prompt = build_prompt(ctx)
-    # A provider, not a string: ADK would read braces in a lab name as session-state placeholders.
+                      language=lang if lang in LANGUAGES else "en-hi", model=MODEL,
+                      purpose="booking" if booking else "report", action_id=call["actionId"] if booking else None)
+    # Each raises unless the call, report, patient and lab (and a booking's action) belong together.
+    tools = (make_booking_tools if booking else make_call_tools)(ctx, db)
+    prompt = (build_booking_prompt if booking else build_prompt)(ctx)
+    # A provider, not a string: ADK would read braces (a lab name's, the booking prompt's {day}) as state placeholders.
     agent = Agent(name="call_agent", model=MODEL, instruction=lambda _: prompt, tools=tools)
     return (ctx, agent) if _answer(db.transaction(), ref) else USED
 
@@ -193,16 +199,20 @@ def add_usage(usage: dict, event: Event) -> None:
 
 
 @firestore.transactional
-def _end(txn, ref, report_ref, status: CallStatus, fields: dict) -> bool:
-    """in_progress -> status with the end fields, and the report -> called, in one write. False, writing nothing,
+def _end(txn, ref, report_ref, status: CallStatus, fields: dict, act_ref=None, answered=True) -> bool:
+    """in_progress -> status with the end fields, and the report -> called, in one write. A booking call (act_ref,
+    its action) never touches its report, and ends an unanswered update as not_told. False, writing nothing,
     when someone else (the sweep) has already ended the call: they publish it."""
     snap = ref.get(transaction=txn)
     if not snap.exists or snap.to_dict().get("status") != CallStatus.in_progress:
         return False
     if status not in _NEXT[CallStatus.in_progress]:
         raise ValueError(f"in_progress -> {status} is not allowed")
+    if act_ref and not answered:  # it reads the action: a transaction's reads must come before its writes
+        end_update(txn, act_ref, ref.id, "not_told")
     txn.update(ref, {"status": status.value, "updatedAt": firestore.SERVER_TIMESTAMP, **fields})
-    txn.update(report_ref, {"status": ReportStatus.called.value, "updatedAt": firestore.SERVER_TIMESTAMP})
+    if not act_ref:
+        txn.update(report_ref, {"status": ReportStatus.called.value, "updatedAt": firestore.SERVER_TIMESTAMP})
     return True
 
 
@@ -227,7 +237,10 @@ def finish(ctx: CallContext, reason: str, rec: Recorder, latency: list, usage: d
             fields["recordingUri"] = f"gs://{os.environ['BUCKET']}/{folder}"  # patient.wav and agent.wav
     except Exception as e:
         log("recording_not_saved", callId=ctx.call_id, error=type(e).__name__)
-    if not _end(db.transaction(), ref, db.collection("reports").document(ctx.report["id"]), status, fields):
+    booking = ctx.purpose == "booking"
+    act_ref = db.collection("actions").document(ctx.action_id) if booking else None
+    if not _end(db.transaction(), ref, db.collection("reports").document(ctx.report["id"]), status, fields,
+                act_ref, ctx.answered):
         log("call_already_ended", callId=ctx.call_id)
         return
     try:  # before the slow metric inserts, so the sweep has the shortest window to publish it too
@@ -238,10 +251,11 @@ def finish(ctx: CallContext, reason: str, rec: Recorder, latency: list, usage: d
         ref.update({"endedPublished": True})
         log("call_reported", callId=ctx.call_id, status=status.value)
     lab, report = ctx.lab["id"], ctx.report["id"]
-    log_event("call_ended", lab_id=lab, call_id=ctx.call_id, report_id=report, status=status.value,
+    names = ("booking_call_ended", "booking_call_usage") if booking else ("call_ended", "call_usage")
+    log_event(names[0], lab_id=lab, call_id=ctx.call_id, report_id=report, status=status.value,
               duration_s=seconds, language=ctx.language, latency_p50_ms=_percentile(replies, 50),
               latency_p95_ms=_percentile(replies, 95))
-    log_event("call_usage", lab_id=lab, call_id=ctx.call_id, model=MODEL,
+    log_event(names[1], lab_id=lab, call_id=ctx.call_id, model=MODEL,
               **{f"{k}_tokens": usage.get(f"{k}_tokens") for k in TOKEN_KINDS})
 
 

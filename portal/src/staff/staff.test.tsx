@@ -6,6 +6,7 @@ import type { Backend, Doc } from './backend'
 import { ErrorBoundary, pct, reach } from './ui'
 import { stripPos } from './Reports'
 import { entryOf, lanes, offered } from './Calendar'
+import { updateState } from './UpdateCall'
 
 afterEach(cleanup)
 
@@ -345,6 +346,87 @@ describe('portal', () => {
     expect(screen.queryByRole('button', { name: /^Open escalations/ })).toBeNull()
   })
 
+  it('booking calls are not the report call', () => {
+    const now = new Date().toISOString()
+    const { b } = fake({
+      ...LONG,
+      reports: [{ id: 'r1', status: 'called', patientId: 'p1', hasCritical: true, tests: [{ name: 'K', value: '7.1', flag: 'critical' }] }],
+      calls: [
+        { id: 'c1', status: 'no_answer', patientId: 'p1', reportId: 'r1', scheduledAt: now },
+        { id: 'c2', status: 'completed', patientId: 'p1', reportId: 'r1', purpose: 'booking', scheduledAt: now },
+      ],
+      escalations: [{ id: 'e1', status: 'open', reason: 'critical_value', reportId: 'r1' }],
+    })
+    show(b)
+    expect(screen.getByRole('region', { name: 'Critical results' }).textContent).toMatch(/Not yet reached\./)
+    expect(screen.getByText('0 of 1 finished · 0 live · 0 scheduled')).toBeTruthy()
+    expect(screen.getByRole('button', { name: /^ ?1 Critical, not yet reached Asha Rao/ })).toBeTruthy()
+  })
+
+  it('a critical escalation reached only by a booking call is not yet reached, and ranks first', async () => {
+    const { b } = fake({
+      ...LONG,
+      reports: [{ id: 'r1', status: 'called', patientId: 'p1', tests: [] }, { id: 'r2', status: 'called', patientId: 'p1', tests: [] }],
+      calls: [{ id: 'c1', status: 'completed', patientId: 'p1', reportId: 'r1' },
+        { id: 'c2', status: 'completed', patientId: 'p1', reportId: 'r2', purpose: 'booking' }],
+      escalations: [{ id: 'e1', status: 'open', reason: 'critical_value', reportId: 'r1', createdAt: '2026-12-01T08:00:00Z' },
+        { id: 'e2', status: 'open', reason: 'critical_value', reportId: 'r2', createdAt: '2026-12-02T08:00:00Z' }],
+    })
+    show(b)
+    await tab('Escalations')
+    const items = screen.getAllByRole('listitem')
+    expect(within(items[0]).getByText(/Report r2/)).toBeTruthy() // newer, but not yet reached: first
+    expect(within(items[0]).getByText(/patient not yet reached$/)).toBeTruthy()
+    expect(within(items[1]).getByText(/patient reached$/)).toBeTruthy()
+  })
+
+  it('labels booking update calls on the Calls page', async () => {
+    const { b } = fake({ ...LONG, calls: [{ id: 'c1', status: 'scheduled', patientId: 'p1', purpose: 'booking' },
+      { id: 'c2', status: 'completed', patientId: 'p1', reportId: 'r1' }] })
+    show(b)
+    await tab('Calls')
+    const rows = within(screen.getByRole('navigation', { name: 'Calls' })).getAllByRole('button')
+    expect(rows.map((r) => r.textContent?.includes('Booking update'))).toEqual([true, false])
+    expect(screen.getByText(/^Booking update · attempt 1/)).toBeTruthy() // the open call's details say it too
+  })
+
+  it('shows the result of a booking call, not requests', async () => {
+    const act = { id: 'a1', status: 'approved', type: 'book_retest', patientId: 'p1', slotId: 's1', update: { status: 'told', slotId: 's1', callId: 'c1' } }
+    const slots = [{ id: 's1', type: 'book_retest', start: '2099-12-05T10:00:00Z' }]
+    const { b } = fake({ ...LONG, slots, actions: [act], calls: [{ id: 'c1', status: 'completed', patientId: 'p1', purpose: 'booking', actionId: 'a1' }] },
+      { 'calls/c1/outcome/final': { id: 'final', summary: 'ok', requests: [], safetyFlags: [] } })
+    show(b)
+    await tab('Calls')
+    expect(screen.getByText('Result')).toBeTruthy()
+    expect(screen.getByText('Told about this time')).toBeTruthy()
+    expect(screen.queryByText('Requests')).toBeNull()
+    expect(screen.getByText('Summary')).toBeTruthy()
+    cleanup()
+    const r = fake({ ...LONG, calls: [{ id: 'c2', status: 'completed', patientId: 'p1' }] }, { 'calls/c2/outcome/final': { id: 'final', summary: 'ok', requests: [], safetyFlags: [] } })
+    show(r.b)
+    await tab('Calls')
+    expect(screen.getByText('Requests')).toBeTruthy()
+  })
+
+  it('shows a booking call result even when no summary was written', async () => {
+    const act = { id: 'a1', status: 'approved', type: 'book_retest', patientId: 'p1', slotId: 's1', update: { status: 'not_reached', slotId: 's1', callId: 'c1' } }
+    const slots = [{ id: 's1', type: 'book_retest', start: '2099-12-05T10:00:00Z' }]
+    const { b } = fake({ ...LONG, slots, actions: [act], calls: [{ id: 'c1', status: 'no_answer', patientId: 'p1', purpose: 'booking', actionId: 'a1' }] })
+    show(b)
+    await tab('Calls')
+    expect(screen.getByText('Result')).toBeTruthy()
+    expect(screen.getByText('Not reached')).toBeTruthy()
+  })
+
+  it('does not count a booking call in the hourly chart', async () => {
+    const { b } = fake({ ...LONG, calls: [{ id: 'c1', status: 'completed', patientId: 'p1', purpose: 'booking', scheduledAt: new Date().toISOString() }] })
+    show(b)
+    const chart = screen.getByRole('region', { name: 'Calls by hour' })
+    await userEvent.click(within(chart).getByRole('button', { name: 'Show as table' }))
+    const cells = within(chart).getAllByRole('row').slice(1).flatMap((r) => within(r).getAllByRole('cell').map((c) => c.textContent))
+    expect(cells.every((v) => v === '0')).toBe(true)
+  })
+
   it('charts have a table view', async () => {
     const { b } = fake({ ...LONG, calls: [{ id: 'c1', status: 'completed', patientId: 'p1', scheduledAt: new Date().toISOString() }] })
     show(b)
@@ -381,6 +463,7 @@ describe('calendar', () => {
   const blk = (svc: string, h: number, rest = '') => screen.getByRole('button',
     { name: new RegExp(`^${svc} slot, .*, ${day(1, h).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}, ${rest}`) })
   const dayView = () => userEvent.click(screen.getByRole('button', { name: 'Day' })) // the week shown may not hold tomorrow
+  const label = (d: Date) => d.toLocaleString(undefined, { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
 
   it('the day grid shows slots as blocks with their seats; a block opens its panel, where staff approve in place', async () => {
     const { b } = fake({
@@ -408,6 +491,8 @@ describe('calendar', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Confirm approve' }))
     expect((b.request.mock.calls[0] as any)[0]).toBe('/api/actions/a1/decision')
     expect(screen.getByRole('status').textContent).toMatch(/Approved/)
+    const ask = screen.getByRole('group', { name: /^Call Asha Rao to confirm / }) // an approved booking asks to call
+    expect(document.activeElement).toBe(within(ask).getByRole('button', { name: 'Call' }))
     await userEvent.keyboard('{Escape}')
     expect(screen.getByRole('region', { name: 'Offered to patients next' })).toBeTruthy()
     expect(document.activeElement).toBe(block)
@@ -479,7 +564,7 @@ describe('calendar', () => {
     expect(within(panel).getByText(/Patients will be offered a doctor callback instead/)).toBeTruthy()
   })
 
-  it('moves a booking only to a free, future slot of the same service, and reminds staff to tell the patient', async () => {
+  it('moves a booking only to a free, future slot of the same service', async () => {
     const { b } = fake({
       patients: PATIENTS,
       slots: [
@@ -500,12 +585,13 @@ describe('calendar', () => {
     const pick = screen.getByRole('combobox', { name: 'New time' }) as HTMLSelectElement
     expect([...pick.options].map((o) => o.value)).toEqual(['', 's2'])
     expect(screen.getByRole('button', { name: 'Move booking' }).hasAttribute('disabled')).toBe(true)
+    expect(screen.queryByText(/Nothing tells the patient/)).toBeNull()
     await userEvent.selectOptions(pick, 's2')
     await userEvent.click(screen.getByRole('button', { name: 'Move booking' }))
     const [path, init] = b.request.mock.calls[0] as any
     expect(path).toBe('/api/actions/a1/move')
     expect(init.json).toEqual({ slotId: 's2' })
-    expect(screen.getByRole('status').textContent).toMatch(/Tell the patient the new time/)
+    expect(screen.getByRole('status').textContent).toBe(`Moved Asha Rao to ${label(day(1, 14))}.`)
   })
 
   it('drags a booking onto another slot: only a free, future slot of the same service takes it', async () => {
@@ -538,7 +624,122 @@ describe('calendar', () => {
     const [path, init] = b.request.mock.calls[0] as any
     expect(path).toBe('/api/actions/a1/move')
     expect(init.json).toEqual({ slotId: 's2' })
-    await waitFor(() => expect(screen.getByRole('status').textContent).toMatch(/Tell the patient the new time/)) // a drop is not awaited like a click
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe(`Moved Asha Rao to ${label(day(1, 14))}.`)) // a drop is not awaited like a click
+  })
+
+  const SLOTS = [{ id: 's1', type: 'book_retest', start: tmr(10), capacity: 1, booked: 1 }, { id: 's2', type: 'book_retest', start: tmr(14), capacity: 2, booked: 0 }]
+  const AFTER = [{ ...SLOTS[0], booked: 0 }, { ...SLOTS[1], booked: 1 }] // the slots once a1 sits in s2
+  const a1 = { id: 'a1', status: 'executed', type: 'book_retest', patientId: 'p1', slotId: 's1', seatHeld: true, createdAt: today(0) }
+  const openS1 = async () => { await tab('Calendar'); await dayView(); await nextDay(); await userEvent.click(blk('Re-test', 10, 'full')) }
+  const pickS2 = async () => {
+    await userEvent.click(screen.getByRole('button', { name: 'Move book retest for Asha Rao' }))
+    await userEvent.selectOptions(screen.getByRole('combobox', { name: 'New time' }), 's2')
+    await userEvent.click(screen.getByRole('button', { name: 'Move booking' }))
+  }
+
+  it('asks to call after moving an approved booking, by picker or by drag', async () => {
+    let f = fake({ patients: PATIENTS, slots: SLOTS, actions: [a1] })
+    show(f.b)
+    await openS1()
+    await pickS2()
+    await f.push('slots', AFTER)
+    await f.push('actions', [{ ...a1, slotId: 's2' }])
+    let ask = screen.getByRole('group', { name: 'Call Asha Rao about the new time?' }) // the panel followed the booking
+    expect(document.activeElement).toBe(within(ask).getByRole('button', { name: 'Call' }))
+    expect(blk('Re-test', 14).getAttribute('aria-expanded')).toBe('true')
+    cleanup()
+
+    // By drag, with the live snapshot landing before the move's response.
+    f = fake({ patients: PATIENTS, slots: SLOTS, actions: [a1] })
+    let release!: () => void
+    f.b.request.mockImplementation(async () => { await new Promise<void>((r) => { release = r }); return new Response('{}') })
+    show(f.b)
+    await openS1()
+    const dataTransfer = { setData: () => {}, effectAllowed: '', dropEffect: '' }
+    fireEvent.dragStart(screen.getByText('Asha Rao').closest('li')!, { dataTransfer })
+    fireEvent.drop(blk('Re-test', 14, '2 of 2 seats free'), { dataTransfer })
+    await f.push('slots', AFTER)
+    await f.push('actions', [{ ...a1, slotId: 's2' }])
+    await act(async () => release())
+    expect(screen.getByRole('status').textContent).toBe(`Moved Asha Rao to ${label(day(1, 14))}.`)
+    ask = screen.getByRole('group', { name: 'Call Asha Rao about the new time?' })
+    expect(document.activeElement).toBe(within(ask).getByRole('button', { name: 'Call' }))
+  })
+
+  it('asks nothing after moving a waiting booking', async () => {
+    const waiting = { ...a1, status: 'proposed' }
+    const { b, push } = fake({ patients: PATIENTS, slots: SLOTS, actions: [waiting] })
+    show(b)
+    await openS1()
+    await pickS2()
+    await push('slots', AFTER)
+    await push('actions', [{ ...waiting, slotId: 's2' }])
+    expect(screen.getByRole('button', { name: 'Approve book retest for Asha Rao' })).toBeTruthy() // the panel followed it
+    expect(screen.queryByRole('group', { name: /^Call/ })).toBeNull()
+  })
+
+  it('shows the status line and Call patient', async () => {
+    const at = new Date()
+    const hm = at.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+    const missed = { ...a1, update: { status: 'not_reached', slotId: 's1', at: '2026-12-01T08:00:00Z' } }
+    const { b, push } = fake({ patients: PATIENTS, slots: SLOTS, actions: [missed] })
+    b.request.mockImplementation(async () => new Response(JSON.stringify({ update: 'scheduled', callAt: at.toISOString() })))
+    show(b)
+    await tab('Calendar')
+    await dayView()
+    await nextDay()
+    const block = blk('Re-test', 10, '.*, needs staff$')
+    expect(block.className).toMatch(/\batt\b/)
+    expect(blk('Re-test', 14, '2 of 2 seats free$').className).not.toMatch(/\batt\b/)
+    expect(within(screen.getAllByRole('list', { name: 'Key' })[0]).getByText('Needs staff')).toBeTruthy()
+    await userEvent.click(block)
+    expect(screen.getByText(/^Not reached/)).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: 'Call patient' }))
+    const ask = screen.getByRole('group', { name: /^Call Asha Rao to confirm / })
+    await userEvent.click(within(ask).getByRole('button', { name: 'Call' }))
+    expect(b.request.mock.calls.at(-1)).toEqual(['/api/actions/a1/update-call', { method: 'POST', json: { call: true } }])
+    const said = `The assistant will call Asha Rao at ${hm}.`
+    expect(screen.getAllByText(said).length).toBe(2) // announced, and still shown where the question was
+    await push('actions', [{ ...missed }]) // a snapshot without the new update: no second call offered yet
+    expect(screen.getAllByText(said).length).toBe(2)
+    expect(screen.queryByRole('button', { name: 'Call patient' })).toBeNull()
+    await push('actions', [{ ...missed, update: { status: 'scheduled', slotId: 's1', callAt: at.toISOString(), at: at.toISOString() } }])
+    expect(screen.getByText(`Update call at ${hm}`)).toBeTruthy()
+    expect(blk('Re-test', 10).className).not.toMatch(/\batt\b/)
+  })
+
+  describe('a waiting update call', () => {
+    const upd = (callAt: Date) => ({ ...a1, update: { status: 'scheduled', slotId: 's1', callId: 'c1', callAt: callAt.toISOString(), at: today(0) } })
+    const lineFor = async (call: Record<string, unknown>, callAt = day(1, 6)) => {
+      show(fake({ patients: PATIENTS, slots: SLOTS, actions: [upd(callAt)], calls: [{ patientId: 'p1', purpose: 'booking', ...call, id: 'c1' }] }).b)
+      await openS1()
+    }
+    it('shows the time of the call itself, which retries move', async () => {
+      await lineFor({ status: 'scheduled', scheduledAt: day(1, 7, 5).toISOString() })
+      expect(screen.getByText(/^Update call at 07:05/)).toBeTruthy()
+    })
+    it('says not told once its call is over', async () => {
+      await lineFor({ status: 'no_answer', scheduledAt: day(1, 7, 5).toISOString() })
+      expect(screen.getByText(/^Patient not told/)).toBeTruthy()
+      expect(screen.getByRole('button', { name: 'Call patient' })).toBeTruthy()
+    })
+    it('says not told when the call is later than 2 hours before the slot', async () => {
+      await lineFor({ status: 'scheduled', scheduledAt: day(1, 9).toISOString() })
+      expect(screen.getByText(/^Patient not told/)).toBeTruthy()
+      expect(screen.getByRole('button', { name: 'Call patient' })).toBeTruthy()
+    })
+  })
+
+  it('asks no call question for a booking whose seat is not held', async () => {
+    const { b, push } = fake({ patients: PATIENTS, slots: [{ id: 's1', type: 'retest', start: '2099-12-05T10:00:00Z' }],
+      actions: [{ id: 'a1', status: 'proposed', type: 'book_retest', patientId: 'p1', slotId: 's1', seatHeld: false, createdAt: today(0) }] })
+    b.request.mockImplementation(async () => new Response('{}'))
+    show(b)
+    await tab('Approvals')
+    await userEvent.click(screen.getByRole('button', { name: 'Approve book retest for Asha Rao' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Confirm approve' }))
+    await push('actions', [])
+    expect(screen.queryByRole('group', { name: /^Call/ })).toBeNull()
   })
 
   it('only supervisors and managers manage slots; seats never go below those booked; only empty slots can go', async () => {
@@ -622,5 +823,99 @@ describe('figures', () => {
     expect(pct([], 50)).toBeNull()
     expect(pct(Array.from({ length: 20 }, (_, i) => i + 1), 95)).toBe(19)
     expect(pct([3, 1, 2], 50)).toBe(2)
+  })
+
+  describe('the call question', () => {
+    const a1 = { id: 'a1', status: 'proposed', type: 'book_retest', patientId: 'p1', slotId: 's1', createdAt: '2026-12-01T08:00:00Z' }
+    const slots = [{ id: 's1', type: 'retest', start: '2099-12-05T10:00:00Z' }]
+    const approve = async (b: any, push: any, body: unknown) => {
+      b.request.mockImplementation(async (p: string) => (p.endsWith('/decision') ? new Response('{}') : new Response(JSON.stringify(body))))
+      await tab('Approvals')
+      await userEvent.click(screen.getByRole('button', { name: 'Approve book retest for Asha Rao' }))
+      await userEvent.click(screen.getByRole('button', { name: 'Confirm approve' }))
+      await push('actions', [{ ...a1, status: 'approved' }])
+    }
+
+    it('says what the patient knows, only for the slot they were told', () => {
+      expect(updateState({ status: 'approved', slotId: 's2', update: { status: 'told', slotId: 's1' } })).toBe('none')
+      expect(updateState({ slotId: 's2', update: { status: 'told', slotId: 's2' } })).toBe('told')
+      expect(updateState({ slotId: 's2', update: { status: 'scheduled', slotId: 's1' } })).toBe('scheduled')
+    })
+
+    it("keeps an approved booking's row until the call question is answered", async () => {
+      const { b, push } = fake({ patients: PATIENTS, slots, actions: [a1] })
+      show(b)
+      const at = new Date()
+      await approve(b, push, { update: 'scheduled', callAt: at.toISOString() })
+      const group = screen.getByRole('group', { name: /^Call Asha Rao to confirm .*2099/ })
+      expect(document.activeElement).toBe(within(group).getByRole('button', { name: 'Call' }))
+      await userEvent.click(within(group).getByRole('button', { name: 'Call' }))
+      const [path, init] = b.request.mock.calls.at(-1) as any
+      expect(path).toBe('/api/actions/a1/update-call')
+      expect(init.json).toEqual({ call: true })
+      const time = at.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+      expect(screen.getByRole('status').textContent).toBe(`The assistant will call Asha Rao at ${time}.`)
+      expect(screen.getAllByText(`The assistant will call Asha Rao at ${time}.`).length).toBe(2)
+      expect(screen.getByRole('row', { name: /Book re-test/ }).className).toBe('leaving')
+    })
+
+    it("Don't call and too soon give fixed text, never the server's", async () => {
+      const { b, push } = fake({ patients: PATIENTS, slots, actions: [a1] })
+      show(b)
+      await approve(b, push, { update: 'too_soon', message: 'SECRET' })
+      await userEvent.click(screen.getByRole('button', { name: 'Call' }))
+      expect(screen.getByRole('status').textContent).toBe('Too soon for the assistant. Phone Asha Rao yourself.')
+      expect(document.body.textContent).not.toContain('SECRET')
+      cleanup()
+      const f = fake({ patients: PATIENTS, slots, actions: [a1] })
+      show(f.b)
+      await approve(f.b, f.push, { update: 'not_called' })
+      await userEvent.click(screen.getByRole('button', { name: "Don't call" }))
+      expect((f.b.request.mock.calls.at(-1) as any)[1].json).toEqual({ call: false })
+      expect(screen.getByRole('status').textContent).toBe('Not called. Tell Asha Rao yourself.')
+    })
+
+    it('an error keeps the question so staff can retry', async () => {
+      const { b, push } = fake({ patients: PATIENTS, slots, actions: [a1] })
+      show(b)
+      await approve(b, push, {})
+      b.request.mockImplementation(async () => new Response('{"detail":"SECRET"}', { status: 409 }))
+      await userEvent.click(screen.getByRole('button', { name: 'Call' }))
+      expect(screen.getAllByText(/not possible in the current state/).length).toBe(2)
+      expect(document.body.textContent).not.toContain('SECRET')
+      expect(screen.getByRole('row', { name: /Book re-test/ }).className).toBe('')
+      expect((screen.getByRole('button', { name: 'Call' }) as HTMLButtonElement).disabled).toBe(false)
+      expect((screen.getByRole('button', { name: "Don't call" }) as HTMLButtonElement).disabled).toBe(false)
+    })
+
+    it('the call question survives the snapshot arriving before the approve response', async () => {
+      const { b, push } = fake({ patients: PATIENTS, slots, actions: [a1] })
+      show(b)
+      let release!: () => void
+      b.request.mockImplementation(async (p: string) => {
+        if (p.endsWith('/decision')) await new Promise<void>((r) => { release = r })
+        return new Response('{}')
+      })
+      await tab('Approvals')
+      await userEvent.click(screen.getByRole('button', { name: 'Approve book retest for Asha Rao' }))
+      await userEvent.click(screen.getByRole('button', { name: 'Confirm approve' }))
+      await push('actions', [{ ...a1, status: 'approved' }])
+      await act(async () => release())
+      expect(screen.getByRole('group', { name: /^Call Asha Rao to confirm/ })).toBeTruthy()
+      expect(screen.queryByRole('button', { name: /^Approve/ })).toBeNull()
+      expect(screen.queryByRole('button', { name: /^Reject/ })).toBeNull()
+    })
+
+    it('approving a callback asks nothing', async () => {
+      const { b, push } = fake({ patients: PATIENTS, actions: [{ ...a1, type: 'doctor_callback' }] })
+      show(b)
+      b.request.mockImplementation(async () => new Response('{}'))
+      await tab('Approvals')
+      await userEvent.click(screen.getByRole('button', { name: 'Approve doctor callback for Asha Rao' }))
+      await userEvent.click(screen.getByRole('button', { name: 'Confirm approve' }))
+      await push('actions', [])
+      expect(screen.queryByRole('group')).toBeNull()
+      expect(b.request).toHaveBeenCalledTimes(1)
+    })
   })
 })

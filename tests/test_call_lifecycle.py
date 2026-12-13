@@ -20,7 +20,7 @@ from google.adk.runners import InMemoryRunner
 from google.cloud import firestore
 from google.genai import types
 from call_tools import CallContext
-from prompt import build_prompt
+from prompt import build_booking_prompt, build_prompt
 from recorder import Recorder
 from seed import data
 from starlette.websockets import WebSocketDisconnect
@@ -44,6 +44,26 @@ def seed_call(db, status="ringing", expires=timedelta(hours=1), report=None):
     ref.collection("private").document("link").set(
         {"token": TOKEN, "joinUrl": f"https://x/call.html#c={CALL}&t={TOKEN}",
          "expiresAt": datetime.now(timezone.utc) + expires})
+
+
+def seed_booking_call(db, status="ringing"):
+    """Makes the call the update call of booking a1, an approved re-test whose seat is held in a future slot.
+    The call keeps its id, so the helpers below apply to it."""
+    seed_call(db, status)
+    db.collection("slots").document("s1").set({"labId": "lab1", "type": "book_retest", "capacity": 3, "booked": 1,
+                                               "start": datetime.now(timezone.utc) + timedelta(days=1)})
+    db.collection("actions").document("a1").set(
+        {"labId": "lab1", "reportId": "r1", "patientId": "p1", "type": "book_retest", "status": "approved",
+         "seatHeld": True, "slotId": "s1", "update": {"status": "scheduled", "callId": CALL}})
+    db.collection("calls").document(CALL).update({"purpose": "booking", "actionId": "a1"})
+
+
+def booking_update(env):
+    return env.db.collection("actions").document("a1").get().get("update")
+
+
+def report_doc(env):
+    return env.db.collection("reports").document("r1").get().to_dict()
 
 
 @pytest.fixture
@@ -571,3 +591,95 @@ def test_token_never_appears_in_logs_or_close_reasons(env, capsys, caplog):
     assert reasons == ["", "", ""]
     out = capsys.readouterr().out + caplog.text
     assert TOKEN not in out and "wrong" not in out and "call_started" in out and "join_refused" in out
+
+
+# ---- booking update calls ----------------------------------------------------------------------------
+def test_booking_call_uses_the_booking_prompt_and_tools(env):
+    seed_booking_call(env.db)
+    seen = {}
+    with live(*GREETING, seen=seen), connect() as ws:
+        start(ws)
+        ws.close()
+        ended(env)
+    agent = seen["agent"]
+    assert [t.name for t in agent.tools] == [
+        "record_consent", "verify_identity", "get_booking", "booking_answer", "escalate_to_human",
+        "set_preferred_language", "end_call"]
+    prompt = agent.instruction(None)  # a provider: ADK would fill {service}, {day} and {time} from session state
+    assert "{service}" in prompt and "{day}" in prompt and "{time}" in prompt
+    assert prompt == build_booking_prompt(SimpleNamespace(lab=data.LAB, language="ta"))
+
+
+def test_booking_call_told(env):
+    seed_booking_call(env.db)
+    report = report_doc(env)
+    with live(*GREETING, hear(), said("patient", "haan ji"), tool("record_consent", given=True),
+              tool("verify_identity", year_of_birth=1985), tool("get_booking"), said("patient", "haan theek hai"),
+              tool("booking_answer", works=True), tool("end_call", status="completed"), TURN_END), connect() as ws:
+        start(ws)
+        ws.send_bytes(b"\7\0")
+        to_the_end(ws)
+        ended(env)
+    assert call_doc(env)["status"] == "completed" and env.published == [CALL]
+    u = booking_update(env)
+    assert (u["status"], u["slotId"], u["by"], u["callId"]) == ("told", "s1", "call", CALL)
+    assert report_doc(env) == report  # a booking call never changes its report
+
+
+def test_booking_call_ended_early_is_not_told(env):
+    seed_booking_call(env.db)
+    report = report_doc(env)
+    with live(*GREETING, hear(), said("patient", "nahin"), tool("record_consent", given=False), TURN_END), \
+            connect() as ws:
+        start(ws)
+        ws.send_bytes(b"\7\0")
+        to_the_end(ws)
+        ended(env)
+    assert call_doc(env)["status"] == "escalated" and env.published == [CALL]
+    assert booking_update(env)["status"] == "not_told" and booking_update(env)["by"] == "call"
+    assert report_doc(env) == report
+
+
+def test_booking_call_hung_up_is_not_told(env):
+    seed_booking_call(env.db)
+    report = report_doc(env)
+    with live(*GREETING, hear(), said("patient", "haan ji"), tool("record_consent", given=True),
+              tool("verify_identity", year_of_birth=1985)), connect() as ws:
+        start(ws)
+        ws.send_bytes(b"\7\0")
+        until(ws, "tool_result", "verify_identity")
+        ws.close()
+        ended(env)
+    assert call_doc(env)["status"] == "failed" and env.published == [CALL]
+    assert booking_update(env)["status"] == "not_told"
+    assert report_doc(env) == report
+
+
+def test_booking_call_events(env):
+    seed_booking_call(env.db)
+    with live(*GREETING), connect() as ws:
+        start(ws)
+        ws.close()
+        ended(env)
+    wait_for(lambda: len(env.events) == 2)
+    (t1, ended_), (t2, used) = env.events
+    assert (t1, t2) == ("booking_call_ended", "booking_call_usage")
+    assert ended_ == {"lab_id": "lab1", "call_id": CALL, "report_id": "r1", "status": "failed",
+                      "duration_s": ended_["duration_s"], "language": "ta", "latency_p50_ms": None,
+                      "latency_p95_ms": None}
+    assert used == {"lab_id": "lab1", "call_id": CALL, "model": call_agent.MODEL,
+                    **{f"{k}_tokens": None for k in call_agent.TOKEN_KINDS}}
+
+
+def test_cancelled_booking_call_link_is_refused(env):
+    seed_booking_call(env.db, status="cancelled")
+    assert close_code(join()) == (4409, "")  # as for a used link
+    assert call_doc(env)["status"] == "cancelled" and booking_update(env)["status"] == "scheduled"
+
+
+def test_booking_call_without_its_action_starts_no_call(env):
+    seed_booking_call(env.db)
+    for action_id in (firestore.DELETE_FIELD, ""):
+        env.db.collection("calls").document(CALL).update({"actionId": action_id})
+        assert close_code(join()) == (1011, "")
+        assert call_doc(env)["status"] == "ringing"

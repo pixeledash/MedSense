@@ -649,3 +649,199 @@ def test_remove_only_empty_slot(env):
     assert r.status_code == 200 and r.json() == {"slotId": "a"}
     assert not env.db.collection("slots").document("a").get().exists
     assert seats(env, "b") == 1
+
+
+# ---- booking update calls ----
+def uc(env, aid, call=True, tok="staff"):
+    return env.c.post(f"/api/actions/{aid}/update-call", headers=H(tok), json={"call": call})
+
+
+def approved(env, slot_id="a"):
+    aid = held(env, slot_id)
+    env.db.collection("actions").document(aid).update({"status": "approved"})
+    return aid
+
+
+def calls(env):
+    return [c.id for c in env.db.collection("calls").stream()]
+
+
+def test_call_schedules_a_booking_call(env):
+    tslot(env, "a"); aid = approved(env)
+    r = uc(env, aid)
+    assert r.status_code == 200 and r.json()["update"] == "scheduled"
+    cid = f"call_{aid}_u1"
+    c = env.db.collection("calls").document(cid).get().to_dict()
+    assert (c["purpose"], c["actionId"], c["reportId"], c["status"], c["attempt"]) == ("booking", aid, "r1", "scheduled", 1)
+    link = env.db.collection("calls").document(cid).collection("private").document("link").get().to_dict()
+    assert link["joinUrl"].endswith("&k=b") and f"#c={cid}&t=" in link["joinUrl"]
+    assert env.tasks == [(f"start-{cid}-1", "/tasks/start-call", NOW, {"callId": cid, "attempt": 1})]
+    u = action(env, aid)["update"]
+    assert (u["status"], u["callId"], u["slotId"]) == ("scheduled", cid, "a")
+    assert (c["patientId"], c["labId"], c["channel"], c["createdBy"], c["scheduledAt"]) == ("p1", "lab1", "web", "u-staff", NOW)
+    assert (u["callAt"], u["by"], action(env, aid)["updateSeq"]) == (NOW, "u-staff", 1) and u["at"]
+    assert datetime.fromisoformat(r.json()["callAt"]) == NOW
+
+
+@pytest.mark.parametrize("st", ["scheduled", "ringing"])
+def test_update_call_twice_makes_one_call(env, st):
+    tslot(env, "a"); aid = approved(env)
+    a = uc(env, aid)
+    env.db.collection("calls").document(f"call_{aid}_u1").update({"status": st})
+    b = uc(env, aid)
+    assert a.json()["update"] == b.json()["update"] == "scheduled"
+    assert datetime.fromisoformat(a.json()["callAt"]) == datetime.fromisoformat(b.json()["callAt"]) == NOW
+    cid = f"call_{aid}_u1"
+    assert calls(env) == [cid]
+    assert {t[0] for t in env.tasks} == {f"start-{cid}-1"}  # the reuse re-queues under the same name
+    a = action(env, aid)
+    assert (a["update"]["callId"], a["updateSeq"]) == (cid, 1)
+
+
+def test_dont_call_marks_not_called(env):
+    tslot(env, "a"); aid = approved(env)
+    env.db.collection("actions").document(aid).update({"status": "executed"})  # what an approval leaves
+    r = uc(env, aid, call=False)
+    assert r.status_code == 200 and r.json() == {"update": "not_called", "callAt": None}
+    u = action(env, aid)["update"]
+    assert (u["status"], u["slotId"], u["callAt"], u["by"]) == ("not_called", "a", None, "u-staff")
+    assert not calls(env) and not env.tasks
+
+
+@pytest.mark.parametrize("st", ["scheduled", "ringing"])
+def test_dont_call_cancels_a_waiting_call(env, st):
+    tslot(env, "a"); aid = approved(env)
+    uc(env, aid)
+    cid = f"call_{aid}_u1"
+    env.db.collection("calls").document(cid).update({"status": st})
+    assert uc(env, aid, call=False).json() == {"update": "not_called", "callAt": None}
+    c = env.db.collection("calls").document(cid).get().to_dict()
+    assert c["status"] == "cancelled" and c["endedAt"] and c["updatedAt"]
+    assert action(env, aid)["update"]["status"] == "not_called"
+    assert uc(env, aid).json()["update"] == "scheduled"  # a later Call makes a fresh call
+    assert action(env, aid)["update"]["callId"] == f"call_{aid}_u2"
+
+
+def test_dont_call_during_the_call_changes_nothing(env):
+    tslot(env, "a"); aid = approved(env)
+    uc(env, aid)
+    cid = f"call_{aid}_u1"
+    env.db.collection("calls").document(cid).update({"status": "in_progress"})
+    before = action(env, aid)["update"]
+    for want in (False, True):
+        r = uc(env, aid, call=want)
+        assert r.status_code == 200 and r.json() == {"update": "in_call", "callAt": None}
+    assert status_of(env, "calls", cid) == "in_progress" and action(env, aid)["update"] == before
+    assert len(env.tasks) == 1 and calls(env) == [cid]
+
+
+def test_too_soon_measured_from_next_window(env):
+    # NOW moved to 20:00 IST; the slot is tomorrow 10:30 IST; the window opens at 09:00, 1.5 h before
+    ist = ZoneInfo("Asia/Kolkata")
+    env.now[0] = datetime(2026, 12, 3, 20, 0, tzinfo=ist)
+    tslot(env, "a", start=datetime(2026, 12, 4, 10, 30, tzinfo=ist)); aid = approved(env)
+    r = uc(env, aid)
+    assert r.status_code == 200 and r.json() == {"update": "too_soon", "callAt": None}
+    u = action(env, aid)["update"]
+    assert (u["status"], u["slotId"]) == ("not_called", "a")
+    assert not calls(env) and not env.tasks
+
+
+def test_too_soon_cancels_a_waiting_call(env):
+    tslot(env, "a"); aid = approved(env)
+    uc(env, aid)  # waits for NOW
+    env.db.collection("slots").document("a").update({"start": NOW + timedelta(hours=1, minutes=59)})
+    assert uc(env, aid).json() == {"update": "too_soon", "callAt": None}
+    assert status_of(env, "calls", f"call_{aid}_u1") == "cancelled"
+    assert action(env, aid)["update"]["status"] == "not_called"
+
+
+@pytest.mark.parametrize("change", [{"status": "proposed"}, {"status": "rejected"}, {"seatHeld": False},
+                                    {"type": "doctor_callback"}, {"slotId": "gone"}, None])
+def test_update_call_only_for_upcoming_approved_bookings(env, change):
+    tslot(env, "a", start=PAST if change is None else DAY)  # None: the booked slot has passed
+    aid = approved(env)
+    if change:
+        env.db.collection("actions").document(aid).update(change)
+    for want in (True, False):
+        assert uc(env, aid, call=want).status_code == 409
+    assert "update" not in action(env, aid) and not calls(env) and not env.tasks
+
+
+def test_update_call_is_lab_scoped(env):
+    tslot(env, "a"); aid = approved(env)
+    assert uc(env, aid, tok="other").status_code == 403
+    assert uc(env, "nope").status_code == 404
+    assert env.c.post(f"/api/actions/{aid}/update-call", json={"call": True}).status_code == 401
+    assert env.c.post(f"/api/actions/{aid}/update-call", headers=H("staff"), json={}).status_code == 422
+    assert "update" not in action(env, aid) and not calls(env) and not env.tasks
+
+
+def test_booking_call_scheduled_event(env, events):
+    tslot(env, "a"); aid = approved(env)
+    uc(env, aid)
+    uc(env, aid)  # reuse: no second event
+    assert events == [("booking_call_scheduled", {"lab_id": "lab1", "call_id": f"call_{aid}_u1", "report_id": "r1",
+                                                  "action_id": aid, "language": "ta"})]
+
+
+# ---- booking update calls at no-answer and in the sweep ----
+def booking_call(env, status="ringing", attempt=3):
+    tslot(env, "a"); aid = approved(env)
+    uc(env, aid)
+    cid = f"call_{aid}_u1"
+    env.db.collection("calls").document(cid).update({"status": status, "attempt": attempt})
+    report(env, "call_scheduled")
+    return aid, cid
+
+
+def test_booking_call_no_answer_marks_not_reached(env):
+    aid, cid = booking_call(env)
+    assert post(env, "/tasks/call-timeout", callId=cid, attempt=3)["status"] == "no_answer"
+    assert status_of(env, "calls", cid) == "no_answer"
+    assert action(env, aid)["update"]["status"] == "not_reached"
+    assert status_of(env, "reports", "r1") == "call_scheduled"
+
+
+def test_sweep_fails_stuck_booking_call_as_not_told(env):
+    aid, cid = booking_call(env, "in_progress", 1)
+    env.db.collection("calls").document(cid).update({"startedAt": NOW - timedelta(minutes=20)})
+    assert env.c.post("/tasks/sweep", headers=H("oidc")).json() == {"swept": 1}
+    assert status_of(env, "calls", cid) == "failed"
+    assert action(env, aid)["update"]["status"] == "not_told"
+    assert status_of(env, "reports", "r1") == "call_scheduled"  # a booking call never changes its report
+
+
+def test_no_answer_of_an_old_call_leaves_the_booking_alone(env):
+    aid, cid = booking_call(env)
+    env.db.collection("actions").document(aid).update({"update.callId": f"call_{aid}_u2"})
+    assert post(env, "/tasks/call-timeout", callId=cid, attempt=3)["status"] == "no_answer"
+    assert action(env, aid)["update"]["status"] == "scheduled"
+
+
+def test_booking_call_ended_event_name(env, events):
+    aid, cid = booking_call(env)
+    post(env, "/tasks/call-timeout", callId=cid, attempt=3)
+    assert [(t, kw["call_id"], kw["status"]) for t, kw in events if t.endswith("_ended")] == [
+        ("booking_call_ended", cid, "no_answer")]
+
+
+def test_too_soon_uses_now_for_a_stale_waiting_call(env):
+    tslot(env, "a"); aid = approved(env)
+    uc(env, aid)  # scheduledAt = NOW
+    env.now[0] = NOW + timedelta(hours=1)  # the start task never fired
+    env.db.collection("slots").document("a").update({"start": NOW + timedelta(hours=2, minutes=30)})  # 1.5 h from now
+    assert uc(env, aid).json() == {"update": "too_soon", "callAt": None}
+    assert status_of(env, "calls", f"call_{aid}_u1") == "cancelled"
+    assert action(env, aid)["update"]["status"] == "not_called"
+
+
+def test_too_soon_uses_now_for_a_ringing_call(env):
+    tslot(env, "a"); aid = approved(env)
+    uc(env, aid)
+    env.db.collection("calls").document(f"call_{aid}_u1").update({"status": "ringing"})
+    env.now[0] = NOW + timedelta(hours=1)
+    env.db.collection("slots").document("a").update({"start": NOW + timedelta(hours=2, minutes=30)})
+    assert uc(env, aid).json() == {"update": "too_soon", "callAt": None}
+    assert status_of(env, "calls", f"call_{aid}_u1") == "cancelled"
+    assert action(env, aid)["update"]["status"] == "not_called"

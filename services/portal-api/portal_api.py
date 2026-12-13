@@ -273,6 +273,17 @@ def move(action_id: str, body: MoveBody, request: Request):
     return {"actionId": action_id, "slotId": body.slotId}
 
 
+class UpdateCallBody(BaseModel):
+    call: bool
+
+
+@app.post("/api/actions/{action_id}/update-call")
+def update_call(action_id: str, body: UpdateCallBody, request: Request):
+    who = staff(request)
+    return scheduling.schedule_update(deps.db(), deps.enqueue, os.environ["CALL_PAGE_URL"], action_id, who["labId"],
+                                      who["uid"], body.call, deps.now())
+
+
 # ---- slots: writes only here; firestore.rules keeps them read-only for the browser ----
 def _slot_admin(request):
     who = staff(request)

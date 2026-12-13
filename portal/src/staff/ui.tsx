@@ -84,6 +84,9 @@ export function pct(xs: number[], p: number) {
   return s[Math.min(s.length - 1, Math.ceil((p / 100) * s.length) - 1)]
 }
 
+/** The report calls among these: a booking update call never tells a patient their result, so it never counts as reaching them. */
+export const reportCalls = (calls: Doc[]) => calls.filter((c) => c.purpose !== 'booking')
+
 /** Reached ÷ finished, so pending calls are not misses (the compute_metrics rule); null when nothing finished. */
 export function reach(calls: Doc[]) {
   const finished = calls.filter((c) => FINISHED.includes(c.status)).length
@@ -96,9 +99,9 @@ export function useAction() {
   const { announce } = useApp()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  async function run(fn: () => Promise<unknown>, done: string) {
+  async function run<T>(fn: () => Promise<T>, done: string | ((result: T) => string)) {
     setBusy(true); setError('')
-    try { await fn(); announce(done); return true } catch (e) { const m = (e as Error).message; setError(m); announce(m); return false } finally { setBusy(false) }
+    try { const r = await fn(); announce(typeof done === 'string' ? done : done(r)); return true } catch (e) { const m = (e as Error).message; setError(m); announce(m); return false } finally { setBusy(false) }
   }
   return { run, busy, error }
 }

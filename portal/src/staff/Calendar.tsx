@@ -1,14 +1,19 @@
 import { useEffect, useRef, useState } from 'react'
-import type { FormEvent, ReactNode, RefObject } from 'react'
+import type { Dispatch, FormEvent, ReactNode, RefObject, SetStateAction } from 'react'
 import { call, when } from './backend'
 import type { Doc } from './backend'
 import { BOOKING, Decide, TYPE_TEXT, words } from './Approvals'
 import { ConfirmButton, Err, Loading, hhmm, patientName, sameDay, useAction, useApp, useCollection, useNow } from './ui'
+import { CallAsk, UpdateLine, callable, updateKey, updateState } from './UpdateCall'
 
 export type State = 'waiting' | 'todo' | 'done' | 'rejected'
 export type Entry = { a: Doc; slot?: Doc; at: Date; timed: boolean; state: State }
 type View = 'day' | 'week' | 'month'
 type Sel = { k: 'slot'; id: string } | { k: 'any'; day: Date } | { k: 'add'; day: Date; time: string } | null
+/** The call question after a move or an approval; `from` is the update it was answered from, so the answer stays until a new one lands. */
+type Asking = { id: string; kind: 'moved' | 'approved'; from?: string } | null
+type Ask = { asking: Asking; setAsking: Dispatch<SetStateAction<Asking>>; onMoved: (e: Entry, s: Doc) => void }
+const NEEDS_STAFF = ['not_reached', 'not_told', 'cant_make_it']
 const STATE_TEXT: Record<State, string> = { waiting: 'Waiting approval', todo: 'Approved, to do', done: 'Done', rejected: 'Rejected' }
 const COUNT_TEXT: Record<State, string> = { waiting: 'waiting approval', todo: 'to do', done: 'done', rejected: 'rejected' }
 const DOTS: State[] = ['waiting', 'todo', 'done'] // rejected shows on its day, not as a dot: it is not work
@@ -104,7 +109,7 @@ function Offered({ slots, now, open, headRef }: { slots: Doc[]; now: Date; open:
 }
 
 /** Move a waiting or upcoming booking to another free slot of the same service. */
-function Move({ e, slots, now }: { e: Entry; slots: Doc[]; now: Date }) {
+function Move({ e, slots, now, onMoved }: { e: Entry; slots: Doc[]; now: Date; onMoved: Ask['onMoved'] }) {
   const { backend, patients } = useApp()
   const { run, busy, error } = useAction()
   const [open, setOpen] = useState(false)
@@ -127,11 +132,10 @@ function Move({ e, slots, now }: { e: Entry; slots: Doc[]; now: Date }) {
               {options.map((s) => <option key={s.id} value={s.id}>{slotLabel(s)}, {seats(free(s))} free</option>)}
             </select>
           </label>
-          <span className="note">Nothing tells the patient. Tell them the new time.</span>
           <span className="row">
             <button disabled={!target || busy} onClick={() => target && run(
               () => call(backend, `/api/actions/${e.a.id}/move`, { method: 'POST', json: { slotId: target.id } }),
-              `Moved ${who} to ${slotLabel(target)}. Tell the patient the new time.`).then((ok) => ok && close())}>Move booking</button>
+              `Moved ${who} to ${slotLabel(target)}.`).then((ok) => { if (ok) { close(); onMoved(e, target) } })}>Move booking</button>
             <button className="secondary" onClick={close}>Cancel</button>
           </span>
         </>
@@ -146,11 +150,12 @@ function Move({ e, slots, now }: { e: Entry; slots: Doc[]; now: Date }) {
   )
 }
 
-function Item({ e, slots, now, onDrag }: { e: Entry; slots: Doc[]; now: Date; onDrag?: (e: Entry | null) => void }) {
+function Item({ e, slots, now, onDrag, ask: { asking, setAsking, onMoved } }: { e: Entry; slots: Doc[]; now: Date; onDrag?: (e: Entry | null) => void; ask: Ask }) {
   const { patients, goto } = useApp()
   const who = patientName(patients, e.a.patientId)
   const movable = canMove(e, now)
   const drag = movable && onDrag
+  const q = asking?.id === e.a.id && (asking.from === undefined || asking.from === updateKey(e.a)) ? asking : null
   return (
     <li className={`ent st-${e.state}`} draggable={drag ? true : undefined}
       onDragStart={drag ? (ev) => { ev.dataTransfer?.setData('text/plain', e.a.id); if (ev.dataTransfer) ev.dataTransfer.effectAllowed = 'move'; onDrag(e) } : undefined}
@@ -163,9 +168,11 @@ function Item({ e, slots, now, onDrag }: { e: Entry; slots: Doc[]; now: Date; on
       </span>
       <span className="row">
         <span className={`chip st-${e.state}`}>{STATE_TEXT[e.state]}</span>
-        {e.state === 'waiting' && <Decide a={e.a} />}
-        {movable && <Move e={e} slots={slots} now={now} />}
+        {e.state === 'waiting' && <Decide a={e.a} onDone={(d) => { if (d === 'approved' && BOOKING.includes(e.a.type) && callable(e.a, e.slot, now)) setAsking({ id: e.a.id, kind: 'approved' }) }} />}
+        {movable && <Move e={e} slots={slots} now={now} onMoved={onMoved} />}
       </span>
+      {q ? <div className="ent-call"><CallAsk a={e.a} kind={q.kind} slot={e.slot} onDone={() => { const from = updateKey(e.a); setAsking((x) => (x?.id === q.id ? { ...x, from } : x)) }} /></div>
+        : e.timed && e.state === 'todo' && <div className="ent-call"><UpdateLine a={e.a} now={now} /></div>}
     </li>
   )
 }
@@ -208,8 +215,8 @@ function SlotTools({ s, onRemoved }: { s: Doc; onRemoved: () => void }) {
   )
 }
 
-function SlotPanel({ s, entries, slots, now, admin, onDrag, headRef, close, onRemoved }: {
-  s: Doc; entries: Entry[]; slots: Doc[]; now: Date; admin: boolean; onDrag: (e: Entry | null) => void
+function SlotPanel({ s, entries, slots, now, admin, onDrag, ask, headRef, close, onRemoved }: {
+  s: Doc; entries: Entry[]; slots: Doc[]; now: Date; admin: boolean; onDrag: (e: Entry | null) => void; ask: Ask
   headRef: RefObject<HTMLHeadingElement | null>; close: () => void; onRemoved: () => void
 }) {
   const start = when(s.start)!
@@ -222,7 +229,7 @@ function SlotPanel({ s, entries, slots, now, admin, onDrag, headRef, close, onRe
     <>
       <PanelHead title={`${SLOT_TEXT[s.type] ?? words(s.type)}, ${shortDay(start)}`} sub={sub} headRef={headRef} close={close} />
       {admin && !past && <SlotTools key={`${s.id}-${s.capacity}`} s={s} onRemoved={onRemoved} /> /* its block is going: focus the panel instead */}
-      {booked.length ? <ul className="ents">{booked.map((e) => <Item key={e.a.id} e={e} slots={slots} now={now} onDrag={onDrag} />)}</ul>
+      {booked.length ? <ul className="ents">{booked.map((e) => <Item key={e.a.id} e={e} slots={slots} now={now} onDrag={onDrag} ask={ask} />)}</ul>
         : <p className="empty">No bookings in this slot.</p>}
       {booked.some((e) => canMove(e, now)) && <p className="note">To move a patient, drag them onto another slot, or use Move.</p>}
     </>
@@ -279,11 +286,12 @@ function SlotBlock({ s, entries, now, selected, onOpen, drag, onDrop }: {
   const booked = Number(s.booked ?? 0)
   const f = free(s)
   const waiting = entries.filter((e) => e.slot?.id === s.id && e.state === 'waiting').length
+  const att = entries.some((e) => e.slot?.id === s.id && NEEDS_STAFF.includes(updateState(e.a)))
   const ok = !!drag && canMoveTo(drag, s, now)
-  const cls = ['blk', `svc-${s.type}`, !past && !f && 'full', past && 'past', selected && 'sel', drag && (ok ? 'drop-ok' : 'drop-no')].filter(Boolean).join(' ')
+  const cls = ['blk', `svc-${s.type}`, !past && !f && 'full', past && 'past', att && 'att', selected && 'sel', drag && (ok ? 'drop-ok' : 'drop-no')].filter(Boolean).join(' ')
   const label = [`${SLOT_TEXT[s.type] ?? words(s.type)} slot, ${dayName(start)}, ${hhmm(s.start)}`,
     past ? `past, ${booked} of ${cap} booked` : f ? `${f} of ${seats(cap)} free` : `full, ${seats(cap)}`,
-    waiting && `${waiting} waiting approval`].filter(Boolean).join(', ')
+    waiting && `${waiting} waiting approval`, att && 'needs staff'].filter(Boolean).join(', ')
   return (
     <button className={cls} data-slot={s.id} aria-label={label} title={label} aria-expanded={selected} aria-controls="cal-panel"
       onClick={(ev) => onOpen(s, ev.currentTarget)}
@@ -413,13 +421,16 @@ export function Calendar() {
   const [day, setDay] = useState(() => startOfDay(new Date()))
   const [sel, setSel] = useState<Sel>(null)
   const [drag, setDrag] = useState<Entry | null>(null)
+  // Here, not in Item: the live snapshot moves a booking to another panel, and an Item can remount before the answer.
+  const [asking, setAsking] = useState<Asking>(null)
   const mover = useAction()
   const head = useRef<HTMLHeadingElement>(null)
   const panelHead = useRef<HTMLHeadingElement>(null)
   const opener = useRef<HTMLElement | null>(null)
   const picked = useRef(false)
   useEffect(() => { if (picked.current) { picked.current = false; head.current?.focus() } }, [view, day])
-  useEffect(() => { if (sel) panelHead.current?.focus() }, [sel])
+  // A call question that took focus in the panel keeps it.
+  useEffect(() => { if (sel && !document.getElementById('cal-panel')?.contains(document.activeElement)) panelHead.current?.focus() }, [sel])
   useEffect(() => {
     if (!sel) return
     const esc = (ev: KeyboardEvent) => { if (ev.key === 'Escape') close() }
@@ -444,18 +455,24 @@ export function Calendar() {
     setSel(null)
     setTimeout(() => back?.focus())
   }
-  const openSlot = (s: Doc, el: HTMLElement) => {
+  const openSlot = (s: Doc, el: HTMLElement | null) => {
     if (view === 'month') setView(narrow() ? 'day' : 'week')
     setDay(startOfDay(when(s.start)!))
     select({ k: 'slot', id: s.id }, el)
   }
+  // The booking leaves the open slot: the panel follows it, and a to-do booking asks whether to call the patient.
+  const onMoved = (e: Entry, s: Doc) => {
+    openSlot(s, null)
+    if (e.state === 'todo') setAsking({ id: e.a.id, kind: 'moved' })
+  }
+  const ask: Ask = { asking, setAsking, onMoved }
   const drop = (s: Doc) => {
     const e = drag
     setDrag(null)
     if (!e || !canMoveTo(e, s, now)) return
     const who = patientName(patients, e.a.patientId)
     mover.run(() => call(backend, `/api/actions/${e.a.id}/move`, { method: 'POST', json: { slotId: s.id } }),
-      `Moved ${who} to ${slotLabel(s)}. Tell the patient the new time.`)
+      `Moved ${who} to ${slotLabel(s)}.`).then((ok) => { if (ok) onMoved(e, s) })
   }
   const title = view === 'day' ? dayName(day) : view === 'month' ? day.toLocaleDateString(undefined, { month: 'long', year: 'numeric' })
     : `${shortDay(ws)} – ${addDays(ws, 6).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })}`
@@ -494,18 +511,19 @@ export function Calendar() {
               <li><i className="sw svc-home_collection" aria-hidden="true" />Home collection</li>
               <li><i className="sw full" aria-hidden="true" />Full</li>
               <li><span className="blk-w" aria-hidden="true">1</span>Waiting approval</li>
+              <li><i className="sw att" aria-hidden="true" />Needs staff</li>
               {admin && <li>Click an empty time to add a slot.</li>}
             </ul>
           </div>
           <aside id="cal-panel" className="cal-panel" aria-label="Details">
             <Err>{mover.error}</Err>
-            {selSlot ? <SlotPanel s={selSlot} entries={entries} slots={list} now={now} admin={admin} onDrag={setDrag} headRef={panelHead} close={close}
+            {selSlot ? <SlotPanel s={selSlot} entries={entries} slots={list} now={now} admin={admin} onDrag={setDrag} ask={ask} headRef={panelHead} close={close}
                 onRemoved={() => { setSel(null); setTimeout(() => panelHead.current?.focus()) }} />
               : sel?.k === 'any' ? (
                 <>
                   <PanelHead title={`Any time, ${shortDay(sel.day)}`} sub="Callbacks and complaints, on the day they came in." headRef={panelHead} close={close} />
                   <ul className="ents">{entries.filter((e) => !e.timed && sameDay(e.at, sel.day)).sort((x, y) => +x.at - +y.at)
-                    .map((e) => <Item key={e.a.id} e={e} slots={list} now={now} />)}</ul>
+                    .map((e) => <Item key={e.a.id} e={e} slots={list} now={now} ask={ask} />)}</ul>
                 </>
               )
               : sel?.k === 'add' ? <AddSlot key={`${+sel.day}-${sel.time}`} day={sel.day} time={sel.time} slots={list} now={now} headRef={panelHead} close={close} />

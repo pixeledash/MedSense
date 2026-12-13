@@ -4,10 +4,10 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from google.cloud import firestore
 
-from medsense.actions import (MoveRefused, create_action, create_escalation, execute_action, hold_slot,
-                              move_slot, release_slot, requires_approval)
+from medsense.actions import (MoveRefused, create_action, create_escalation, end_update_now, execute_action,
+                              hold_slot, move_slot, release_slot, requires_approval)
 from medsense.enums import ActionType
-from medsense.store import set_call_status
+from medsense.store import _NEXT, set_call_status
 
 BY = {"agent": "action-agent", "model": "gemini-4-hydrogen"}
 
@@ -331,3 +331,17 @@ def test_refused_move_writes_nothing(db):
     assert (e.value.code, e.value.msg) == (409, "That slot is full.")
     assert (booked(db, "s1"), booked(db, "s2")) == (1, 2)
     assert db.collection("actions").document("c1_book_retest_s1").get().get("slotId") == "s1"
+
+
+def test_end_update_writes_only_for_its_own_waiting_call(db):
+    ref = db.collection("actions").document("a1")
+    ref.set({"update": {"status": "scheduled", "callId": "call_a1_u1", "slotId": "s1"}})
+    assert end_update_now(db, "a1", "call_a1_u2", "told") is False          # another call
+    assert end_update_now(db, "a1", "call_a1_u1", "told", slot_id="s1") is True
+    assert ref.get().get("update")["status"] == "told"
+    assert end_update_now(db, "a1", "call_a1_u1", "not_told") is False      # already answered
+
+
+def test_cancelled_is_reachable_from_scheduled_and_ringing():
+    assert "cancelled" in _NEXT["scheduled"] and "cancelled" in _NEXT["ringing"]
+    assert "cancelled" not in _NEXT["in_progress"]

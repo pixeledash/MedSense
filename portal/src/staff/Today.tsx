@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { when } from './backend'
 import type { Doc } from './backend'
 import { CALL_TEXT } from './Calls'
-import { Bars, LIVE, REACHED, ago, clock, hhmm, patientName, pct, reach, sameDay, useApp, useNow } from './ui'
+import { Bars, LIVE, REACHED, ago, clock, hhmm, patientName, pct, reach, reportCalls, sameDay, useApp, useNow } from './ui'
 
 const still = () => typeof matchMedia !== 'function' || typeof requestAnimationFrame !== 'function' || matchMedia('(prefers-reduced-motion: reduce)').matches
 
@@ -84,7 +84,7 @@ export function Today() {
   const failed = ['reports', 'calls', 'escalations', 'actions'].some((c) => data[c]?.failed)
   const calls = docs('calls'), reports = docs('reports')
   const critical = reports.filter((r) => r.hasCritical && r.status !== 'closed'
-    && !calls.some((c) => c.reportId === r.id && REACHED.includes(c.status)))
+    && !reportCalls(calls).some((c) => c.reportId === r.id && REACHED.includes(c.status)))
   const open = docs('escalations').filter((e) => e.status === 'open')
   const openCrit = open.filter((e) => e.reason === 'critical_value').length
   const waiting = docs('actions').filter((a) => a.status === 'proposed')
@@ -92,14 +92,14 @@ export function Today() {
   const review = reports.filter((r) => r.status === 'needs_review')
   const live = calls.filter((c) => LIVE.includes(c.status))
   const today = calls.filter((c) => sameDay(dayOf(c), now))
-  const r = reach(today)
+  const r = reach(reportCalls(today))
   const scheduled = today.filter((c) => c.status === 'scheduled').length
 
   const hours = today.map((c) => dayOf(c)!.getHours())
   const first = Math.min(8, ...hours), last = Math.max(18, ...hours)
   const cols = Array.from({ length: last - first + 1 }, (_, i) => {
     const h = first + i
-    const at = today.filter((c) => dayOf(c)!.getHours() === h)
+    const at = reportCalls(today).filter((c) => dayOf(c)!.getHours() === h)
     const n = (s: string[]) => at.filter((c) => s.includes(c.status)).length
     return { label: String(h).padStart(2, '0'), current: h === now.getHours(), values: [n(REACHED), n(['no_answer', 'failed']), n(LIVE), n(['scheduled'])] }
   })
@@ -158,7 +158,7 @@ export function Today() {
           series={[{ name: 'Reached', cls: 's-reach' }, { name: 'No answer', cls: 's-miss' }, { name: 'Live', cls: 's-live' }, { name: 'Scheduled', cls: 's-sched' }]} />
       </div>
       <div className="two">
-        <ReachWeek calls={calls} now={now} />
+        <ReachWeek calls={reportCalls(calls)} now={now} />
         <section aria-labelledby="aq">
           <h2 id="aq" className="k">Call quality today</h2>
           <div className="rule quality">

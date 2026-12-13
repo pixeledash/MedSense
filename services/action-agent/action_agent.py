@@ -334,6 +334,8 @@ def handle(db, message, model, read=_download) -> None:
         call_now = ref.get().to_dict() or {}
         marks = sorted(have | {r.value for r in plan.escalations}) or (["escalated"] if call_now.get("status") == "escalated" else [])
         outcome |= {"escalations": marks, "needsFollowUp": bool(marks)}  # the model can add escalations, never remove one
+        if call.get("purpose") == "booking":  # a booking call is not a report call: it changes nothing but its outcome and escalations
+            plan.actions, plan.language = [], None
         n_a, n_e, made, n_x = _write(db, call, plan, outcome, {"agent": AGENT, "model": used if turns else None}, critical)
     except Exception as e:  # transient model or Firestore error, or bad model output
         if isinstance(e, gex.AlreadyExists) and ref.collection("outcome").document("final").get().exists:

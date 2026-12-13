@@ -5,12 +5,14 @@ import re
 import time
 import types as pytypes
 from concurrent.futures import ThreadPoolExecutor
+from zoneinfo import ZoneInfo
 
 import pytest
 from google.adk.tools.function_tool import FunctionTool
 from google.genai import types
 
 import call_tools
+import prompt as prompts
 from call_tools import CallContext, make_call_tools
 from medsense.enums import LANGUAGES
 from medsense.flags import _ALIASES, test_code
@@ -550,3 +552,170 @@ def test_hear_keeps_the_callers_words_since_the_agents_last_turn():
     assert call_tools._words(ctx.heard) == {"haan", "ji"}  # never the agent's own words
     ctx.hear(Event(author="call_agent", turn_complete=True))
     assert ctx.heard == ""
+
+
+# ---- booking update calls: confirm the booking's day and time, and whether it works ---------------------------
+ACTION = {"type": "book_retest", "status": "approved", "seatHeld": True, "slotId": "s1", "patientId": "p1",
+          "labId": "lab-demo", "reportId": "r1", "update": {"status": "scheduled", "callId": "c1"}}
+GONE = "Say the lab will contact them about their booking, then end the call."
+
+
+@pytest.fixture
+def booking(world):  # c1 is the update call for action a1, whose seat is held in s1
+    world.document("calls/c1").update({"purpose": "booking", "actionId": "a1"})
+    world.document("actions/a1").set(ACTION)
+    return world
+
+
+def book(db, consent=True, verified=True, heard=SAID, **kw):
+    ctx = CallContext(call_id="c1", lab=LAB, patient=PATIENT, report=REPORT, consent=consent, verified=verified,
+                      heard=heard, purpose="booking", action_id="a1", **kw)
+    tools = call_tools.make_booking_tools(ctx, db)
+    return pytypes.SimpleNamespace(ctx=ctx, tools=tools, **{x.name: x.func for x in tools})
+
+
+def update_of(db):
+    return db.document("actions/a1").get().get("update")
+
+
+def test_booking_tool_set_is_exactly(booking):
+    b = book(booking)
+    assert [x.name for x in b.tools] == ["record_consent", "verify_identity", "get_booking", "booking_answer",
+                                         "escalate_to_human", "set_preferred_language", "end_call"]
+    blocking = {x.name for x in b.tools if x.behavior == types.Behavior.BLOCKING}
+    assert blocking == {"record_consent", "verify_identity", "get_booking", "booking_answer", "end_call"}
+    for x in b.tools:
+        assert not {"call_id", "patient_id", "report_id", "lab_id", "action_id", "slot_id"} & set(inspect.signature(x.func).parameters)
+
+
+def test_booking_tools_need_the_booking_call(world):
+    with pytest.raises(ValueError):  # c1 is a report call here
+        book(world)
+    world.document("calls/c1").update({"purpose": "booking", "actionId": "a2"})
+    with pytest.raises(ValueError):  # the update call of another booking
+        book(world)
+
+
+def test_report_tools_refuse_a_booking_call(booking):
+    with pytest.raises(ValueError):
+        make(booking)
+
+
+def test_booking_tools_need_identity_first(booking):
+    b = book(booking, consent=None, verified=False)
+    assert b.get_booking()["status"] == "refused" and b.booking_answer(True)["status"] == "refused"
+    b.record_consent(True)
+    assert b.get_booking()["status"] == "refused" and b.booking_answer(True)["status"] == "refused"
+    b.verify_identity(1985)
+    assert b.get_booking()["status"] == "ok" and update_of(booking)["status"] == "scheduled"
+
+
+def test_get_booking_says_service_day_and_time(booking):
+    b = book(booking)
+    st = booking.document("slots/s1").get().get("start").astimezone(ZoneInfo(LAB["timezone"]))
+    r = b.get_booking()
+    assert r == {"status": "ok", "service": "re-test", "day": st.strftime("%A %d %B"), "time": st.strftime("%H:%M"),
+                 "confirmed": True}
+    assert not {"s1", "a1", "c1", "r1"} & set(re.findall(r"\w+", json.dumps(r))) and b.ctx.told_slot == "s1"
+    booking.document("actions/a1").update({"type": "home_collection", "slotId": "home1"})
+    assert b.get_booking()["service"] == "home collection" and b.ctx.told_slot == "home1"
+
+
+@pytest.mark.parametrize("change", [None, {"status": "rejected"}, {"status": "proposed"}, {"seatHeld": False},
+                                    {"patientId": "p2"}, {"labId": "other"}, {"slotId": "past"}, {"slotId": "nope"},
+                                    {"slotId": "foreign"}, {"update": {"status": "scheduled", "callId": "other"}}])
+def test_get_booking_refuses(booking, change):
+    ref = booking.document("actions/a1")
+    ref.delete() if change is None else ref.update(change)
+    b = book(booking)
+    b.ctx.told_slot = "s1"  # told earlier in the call: a refusal un-tells it
+    assert b.get_booking() == call_tools._refuse(GONE, True) and b.ctx.told_slot is None
+
+
+def test_answer_records_the_slot_told_not_the_slot_now(booking):
+    b = book(booking)
+    b.get_booking()
+    booking.document("actions/a1").update({"slotId": "s2"})  # staff move the booking during the call
+    r = b.booking_answer(True)
+    u = update_of(booking)
+    assert r["status"] == "ok" and "end_call" in r["guidance"] and b.ctx.answered
+    assert {k: u[k] for k in ("status", "slotId", "callId", "by")} == {"status": "told", "slotId": "s1", "callId": "c1", "by": "call"}
+    assert u["at"]
+
+
+def test_a_yes_can_change_to_a_no_once(booking):
+    b = book(booking)
+    b.get_booking()
+    assert b.booking_answer(True)["status"] == "ok" and update_of(booking)["status"] == "told"
+    assert b.booking_answer(False)["status"] == "ok"
+    assert update_of(booking)["status"] == "cant_make_it" and update_of(booking)["callId"] == "c1"
+    assert b.booking_answer(True)["status"] == "refused" and b.booking_answer(False)["status"] == "refused"
+    assert update_of(booking)["status"] == "cant_make_it"
+
+
+def test_a_no_stays_a_no(booking):
+    b = book(booking)
+    b.get_booking()
+    b.booking_answer(False)
+    assert b.booking_answer(True)["status"] == "refused" and update_of(booking)["status"] == "cant_make_it"
+
+
+def test_a_changed_answer_needs_the_update_call(booking):
+    b = book(booking)
+    b.get_booking()
+    b.booking_answer(True)
+    booking.document("actions/a1").update({"update.callId": "other"})
+    assert b.booking_answer(False) == call_tools._refuse(GONE, True) and update_of(booking)["status"] == "told"
+
+
+def test_answer_needs_a_heard_yes_or_no(booking):
+    b = book(booking, heard="")
+    b.get_booking()
+    assert b.booking_answer(True)["status"] == "unclear" and b.booking_answer(False)["status"] == "unclear"
+    b.ctx.heard = " yes"
+    assert b.booking_answer(False)["status"] == "unclear"  # a no needs a spoken no
+    assert update_of(booking) == ACTION["update"] and not b.ctx.answered
+
+
+def test_cant_make_it(booking):
+    b = book(booking, heard=" no, I can't")
+    b.get_booking()
+    r = b.booking_answer(False)
+    assert r["status"] == "ok" and "lab will call" in r["guidance"] and "end_call" in r["guidance"] and b.ctx.answered
+    assert {k: update_of(booking)[k] for k in ("status", "slotId")} == {"status": "cant_make_it", "slotId": "s1"}
+
+
+def test_answer_needs_get_booking_first(booking):
+    b = book(booking)
+    r = b.booking_answer(True)
+    assert r["status"] == "retry" and "get_booking" in r["guidance"] and update_of(booking) == ACTION["update"]
+
+
+def test_answer_writes_nothing_once_another_call_owns_the_update(booking):
+    b = book(booking)
+    b.get_booking()
+    booking.document("actions/a1").update({"update.callId": "other"})
+    assert b.booking_answer(True) == call_tools._refuse(GONE, True)
+    assert update_of(booking) == {"status": "scheduled", "callId": "other"}
+
+
+def test_booking_tools_end_like_report_tools(booking):
+    b = book(booking)
+    b.get_booking()
+    assert b.end_call("completed")["callStatus"] == "completed"
+    assert b.get_booking()["status"] == "refused" and b.booking_answer(True)["status"] == "refused"
+    assert update_of(booking) == ACTION["update"]
+
+
+def test_booking_prompt_has_no_report_steps():
+    p = {"id": "p1", "name": "Zubin Quackenbush", "yearOfBirth": 1937}
+    rep = {**REPORT, "tests": [_t("Hemoglobin", "HGB", "99.7", "g/dL", "normal")]}
+    prompt = prompts.build_booking_prompt(CallContext(call_id="c1", lab=LAB, patient=p, report=rep, purpose="booking",
+                                                      action_id="a1"))
+    assert "get_booking" in prompt and "booking_answer" in prompt and "get_report_summary" not in prompt
+    for s in (LAB["name"], "recorded", "record_consent", "verify_identity", "end_call", "112", "escalate_to_human",
+              "set_preferred_language", "Manglish", "Never talk about results; say their doctor or the lab will explain.",
+              "id aloud", "find a new time", "feel unwell"):
+        assert s in prompt
+    for secret in ("Zubin", "Quackenbush", "1937", "99.7", "g/dL", "Hemoglobin", "pendingReview", "hasCritical"):
+        assert secret not in prompt
