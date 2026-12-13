@@ -4,16 +4,18 @@ import os
 import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from typing import Literal
 
 from fastapi import FastAPI, Form, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from google.api_core.exceptions import AlreadyExists
 from google.cloud import firestore
-from pydantic import BaseModel
+from google.cloud.firestore_v1.base_query import FieldFilter
+from pydantic import AwareDatetime, BaseModel, Field
 
 import scheduling
-from medsense.actions import execute_action, release_slot
+from medsense.actions import MoveRefused, execute_action, move_slot, release_slot
 from medsense.enums import ActionStatus, ActionType, EscalationReason
 from scheduling import Refused
 
@@ -98,6 +100,7 @@ async def _invalid(request, exc):
 
 
 @app.exception_handler(Refused)
+@app.exception_handler(MoveRefused)
 async def _refused(request, exc):
     return JSONResponse({"detail": exc.msg}, status_code=exc.code)
 
@@ -257,6 +260,89 @@ def decide(action_id: str, body: DecisionBody, request: Request):
     elif d["type"] in BOOKING and d.get("slotId"):
         release_slot(db, d["slotId"], action_id=action_id)
     return {"actionId": action_id, "status": d["status"]}
+
+
+class MoveBody(BaseModel):
+    slotId: str = Field(min_length=1, pattern=r"^[^/]+$")
+
+
+@app.post("/api/actions/{action_id}/move")
+def move(action_id: str, body: MoveBody, request: Request):
+    who = staff(request)
+    move_slot(deps.db(), action_id, body.slotId, lab_id=who["labId"], by=who["uid"], now=deps.now())
+    return {"actionId": action_id, "slotId": body.slotId}
+
+
+# ---- slots: writes only here; firestore.rules keeps them read-only for the browser ----
+def _slot_admin(request):
+    who = staff(request)
+    if who["role"] not in ("supervisor", "manager"):
+        raise HTTPException(403, "Only a supervisor or manager can change slots.")
+    return who
+
+
+class NewSlot(BaseModel):
+    start: AwareDatetime
+    type: Literal["book_retest", "home_collection"]
+    capacity: int = Field(ge=1, le=20)
+
+
+@firestore.transactional
+def _add_slot(txn, ref, data):
+    q = (ref.parent.where(filter=FieldFilter("labId", "==", data["labId"]))
+         .where(filter=FieldFilter("type", "==", data["type"]))
+         .where(filter=FieldFilter("start", "==", data["start"])).limit(1))
+    if list(txn.get(q)):
+        raise Refused(409, "A slot of that type already starts then.")
+    txn.create(ref, data)
+
+
+@app.post("/api/slots", status_code=201)
+def add_slot(body: NewSlot, request: Request):
+    who = _slot_admin(request)
+    if body.start <= deps.now():
+        raise Refused(409, "Pick a time in the future.")
+    db = deps.db()
+    ref = db.collection("slots").document(uuid.uuid4().hex)
+    _add_slot(db.transaction(), ref, {
+        "labId": who["labId"], "type": body.type, "start": body.start, "capacity": body.capacity, "booked": 0,
+        "createdBy": who["uid"], "createdAt": firestore.SERVER_TIMESTAMP, "updatedAt": firestore.SERVER_TIMESTAMP})
+    return {"slotId": ref.id}
+
+
+class Seats(BaseModel):
+    capacity: int = Field(ge=1, le=20)
+
+
+@firestore.transactional
+def _set_seats(txn, ref, who, capacity):
+    d = _own(ref.get(transaction=txn), who)
+    if capacity < d["booked"]:
+        raise Refused(409, f"{d['booked']} seats are booked; seats can't go below that.")
+    txn.update(ref, {"capacity": capacity, "updatedBy": who["uid"], "updatedAt": firestore.SERVER_TIMESTAMP})
+
+
+@app.patch("/api/slots/{slot_id}")
+def set_seats(slot_id: str, body: Seats, request: Request):
+    who = _slot_admin(request)
+    db = deps.db()
+    _set_seats(db.transaction(), db.collection("slots").document(slot_id), who, body.capacity)
+    return {"slotId": slot_id, "capacity": body.capacity}
+
+
+@firestore.transactional
+def _remove_slot(txn, ref, who):
+    if _own(ref.get(transaction=txn), who)["booked"] > 0:
+        raise Refused(409, "Move the bookings out first.")
+    txn.delete(ref)  # a hard delete, so the call agent's list_slots never offers it
+
+
+@app.delete("/api/slots/{slot_id}")
+def remove_slot(slot_id: str, request: Request):
+    who = _slot_admin(request)
+    db = deps.db()
+    _remove_slot(db.transaction(), db.collection("slots").document(slot_id), who)
+    return {"slotId": slot_id}
 
 
 @firestore.transactional

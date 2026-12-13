@@ -1,10 +1,11 @@
 import threading
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from google.cloud import firestore
 
-from medsense.actions import (create_action, create_escalation, execute_action, hold_slot,
-                              release_slot, requires_approval)
+from medsense.actions import (MoveRefused, create_action, create_escalation, execute_action, hold_slot,
+                              move_slot, release_slot, requires_approval)
 from medsense.enums import ActionType
 from medsense.store import set_call_status
 
@@ -284,3 +285,49 @@ def test_hold_refuses_non_booking_type_even_on_a_slot_of_that_type(db):
     with pytest.raises(ValueError):
         hold_slot(db, call, "s9", "doctor_callback", created_by=BY)
     assert booked(db, "s9") == 0
+
+
+# --- move ---
+
+SOON = datetime.now(timezone.utc) + timedelta(days=1)
+
+
+def timed_slot(db, id, booked=0, capacity=2, start=SOON):
+    db.collection("slots").document(id).set(
+        {"labId": "lab1", "type": "book_retest", "capacity": capacity, "booked": booked, "start": start})
+
+
+def test_move_slot_moves_the_seat_in_one_go(db):
+    call = make_call(db)
+    timed_slot(db, "s1")
+    timed_slot(db, "s2", booked=1)
+    hold_slot(db, call, "s1", "book_retest", created_by=BY)
+    move_slot(db, "c1_book_retest_s1", "s2", lab_id="lab1", by="u1")
+    assert (booked(db, "s1"), booked(db, "s2")) == (0, 2)
+    d = db.collection("actions").document("c1_book_retest_s1").get().to_dict()
+    assert (d["slotId"], d["movedFrom"], d["movedBy"], d["status"], d["seatHeld"]) == ("s2", "s1", "u1", "proposed", True)
+    assert d["movedAt"] and d["updatedAt"]
+    release_slot(db, "s2", action_id="c1_book_retest_s1")  # a later reject frees the new seat
+    assert booked(db, "s2") == 1
+
+
+def test_move_never_takes_old_slot_below_zero(db):
+    call = make_call(db)
+    timed_slot(db, "s1")
+    timed_slot(db, "s2")
+    hold_slot(db, call, "s1", "book_retest", created_by=BY)
+    db.collection("slots").document("s1").update({"booked": 0})  # drifted count
+    move_slot(db, "c1_book_retest_s1", "s2", lab_id="lab1", by="u1")
+    assert (booked(db, "s1"), booked(db, "s2")) == (0, 1)
+
+
+def test_refused_move_writes_nothing(db):
+    call = make_call(db)
+    timed_slot(db, "s1")
+    timed_slot(db, "s2", booked=2)
+    hold_slot(db, call, "s1", "book_retest", created_by=BY)
+    with pytest.raises(MoveRefused) as e:
+        move_slot(db, "c1_book_retest_s1", "s2", lab_id="lab1", by="u1")
+    assert (e.value.code, e.value.msg) == (409, "That slot is full.")
+    assert (booked(db, "s1"), booked(db, "s2")) == (1, 2)
+    assert db.collection("actions").document("c1_book_retest_s1").get().get("slotId") == "s1"

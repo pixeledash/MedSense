@@ -465,3 +465,187 @@ def test_sweep_republishes_any_terminal_call_with_unpublished_flag(env):
     assert all(env.db.collection("calls").document(i).get().get("endedPublished") is True for i in ("done", "esc", "na"))
     env.c.post("/tasks/sweep", headers=H("oidc"))
     assert len(env.published) == 3
+
+
+# ---- moving bookings and managing slots ----
+DAY, PAST = NOW + timedelta(days=1), NOW - timedelta(hours=1)
+STUCK = "Only waiting or upcoming bookings can move."
+ADMIN_ONLY = "Only a supervisor or manager can change slots."
+
+
+def tslot(env, id, type="book_retest", start=DAY, booked=0, capacity=2, lab="lab1"):
+    env.db.collection("slots").document(id).set(
+        {"labId": lab, "type": type, "start": start, "capacity": capacity, "booked": booked})
+
+
+def seats(env, id):
+    return env.db.collection("slots").document(id).get().get("booked")
+
+
+def action(env, aid):
+    return env.db.collection("actions").document(aid).get().to_dict()
+
+
+def held(env, slot_id="a"):
+    hold_slot(env.db, CALL, slot_id, "book_retest", created_by="call-agent")
+    return f"c1_book_retest_{slot_id}"
+
+
+def mv(env, aid, sid="b", tok="staff"):
+    return env.c.post(f"/api/actions/{aid}/move", headers=H(tok), json={"slotId": sid})
+
+
+@pytest.mark.parametrize("status", ["proposed", "approved", "executed"])
+def test_move_waiting_or_upcoming_booking(env, status):
+    tslot(env, "a")
+    tslot(env, "b", booked=1)
+    aid = held(env)
+    env.db.collection("actions").document(aid).update({"status": status})
+    r = mv(env, aid)
+    assert r.status_code == 200 and r.json() == {"actionId": aid, "slotId": "b"}
+    assert (seats(env, "a"), seats(env, "b")) == (0, 2)
+    a = action(env, aid)
+    assert (a["slotId"], a["movedFrom"], a["movedBy"], a["status"], a["seatHeld"]) == ("b", "a", "u-staff", status, True)
+    assert a["movedAt"] and a["updatedAt"]
+
+
+def test_moved_booking_rejected_frees_the_new_seat(env):
+    tslot(env, "a")
+    tslot(env, "b")
+    aid = held(env)
+    assert mv(env, aid).status_code == 200
+    assert decide(env, aid).status_code == 200
+    assert (seats(env, "a"), seats(env, "b")) == (0, 0)
+
+
+@pytest.mark.parametrize("change", [{"status": "rejected"}, {"seatHeld": False}, {"type": "doctor_callback"}, None])
+def test_only_held_upcoming_bookings_move(env, change):
+    tslot(env, "a", start=PAST if change is None else DAY)  # None: the booked slot has passed
+    tslot(env, "b")
+    aid = held(env)
+    if change:
+        env.db.collection("actions").document(aid).update(change)
+    r = mv(env, aid)
+    assert (r.status_code, r.json()["detail"]) == (409, STUCK)
+    assert (seats(env, "a"), seats(env, "b"), action(env, aid)["slotId"]) == (1, 0, "a")
+
+
+@pytest.mark.parametrize("target,msg", [
+    ({"type": "home_collection"}, "That slot is for a different service."),
+    ({"start": PAST}, "That slot has passed."),
+    ({"booked": 2}, "That slot is full."),
+])
+def test_move_refused_by_target_slot(env, target, msg):
+    tslot(env, "a")
+    tslot(env, "b", **target)
+    aid = held(env)
+    r = mv(env, aid)
+    assert (r.status_code, r.json()["detail"]) == (409, msg)
+    assert (seats(env, "a"), seats(env, "b"), action(env, aid)["slotId"]) == (1, target.get("booked", 0), "a")
+
+
+def test_move_to_same_slot_refused_even_when_full(env):
+    tslot(env, "a", capacity=1)
+    aid = held(env)
+    r = mv(env, aid, "a")
+    assert (r.status_code, r.json()["detail"]) == (409, "The booking is already in that slot.")
+    assert seats(env, "a") == 1
+
+
+def test_move_is_lab_scoped(env):
+    tslot(env, "a")
+    tslot(env, "b")
+    tslot(env, "x", lab="lab2")
+    aid = held(env)
+    assert mv(env, aid, tok="other").status_code == 403
+    assert mv(env, "nope").status_code == 404
+    assert mv(env, aid, "x").status_code == 403
+    assert mv(env, aid, "missing").status_code == 404
+    assert env.c.post(f"/api/actions/{aid}/move", json={"slotId": "b"}).status_code == 401
+    for body in ({}, {"slotId": ""}, {"slotId": "a/b"}):
+        assert env.c.post(f"/api/actions/{aid}/move", headers=H("staff"), json=body).status_code == 422
+    assert (seats(env, "a"), seats(env, "b"), seats(env, "x"), action(env, aid)["slotId"]) == (1, 0, 0, "a")
+
+
+def add(env, tok="sup", **kw):
+    return env.c.post("/api/slots", headers=H(tok), json={
+        "start": (NOW + timedelta(days=2)).isoformat(), "type": "book_retest", "capacity": 3, **kw})
+
+
+@pytest.mark.parametrize("tok,uid", [("sup", "u-sup"), ("mgr", "u-mgr")])
+def test_supervisor_or_manager_adds_slot(env, tok, uid):
+    r = add(env, tok)
+    assert r.status_code == 201
+    d = env.db.collection("slots").document(r.json()["slotId"]).get().to_dict()
+    assert d["start"] == NOW + timedelta(days=2)  # stored as a timestamp
+    assert (d["labId"], d["type"], d["capacity"], d["booked"], d["createdBy"]) == ("lab1", "book_retest", 3, 0, uid)
+    assert d["createdAt"] and d["updatedAt"]
+
+
+def test_staff_cannot_change_slots(env):
+    tslot(env, "a")
+    for r in (add(env, "staff"), env.c.patch("/api/slots/a", headers=H("staff"), json={"capacity": 5}),
+              env.c.delete("/api/slots/a", headers=H("staff"))):
+        assert (r.status_code, r.json()["detail"]) == (403, ADMIN_ONLY)
+    assert [s.to_dict()["capacity"] for s in env.db.collection("slots").stream()] == [2]
+
+
+@pytest.mark.parametrize("start", [PAST, NOW])
+def test_new_slot_must_be_in_the_future(env, start):
+    r = add(env, start=start.isoformat())
+    assert (r.status_code, r.json()["detail"]) == (409, "Pick a time in the future.")
+    assert not list(env.db.collection("slots").stream())
+
+
+def test_one_slot_per_type_and_start(env):
+    tslot(env, "a")
+    tslot(env, "x", lab="lab2", type="home_collection")
+    r = add(env, start=DAY.astimezone(timezone.utc).isoformat())  # same instant, other offset
+    assert (r.status_code, r.json()["detail"]) == (409, "A slot of that type already starts then.")
+    assert add(env, start=DAY.isoformat(), type="home_collection").status_code == 201  # other lab's slot doesn't count
+    assert len(list(env.db.collection("slots").stream())) == 3
+
+
+@pytest.mark.parametrize("body", [{"start": "2026-12-05T10:00:00"}, {"capacity": 0}, {"capacity": 21},
+                                  {"type": "doctor_callback"}, {"start": "tomorrow"}])
+def test_bad_slot_body_422(env, body):
+    assert add(env, **body).status_code == 422
+    assert env.c.patch("/api/slots/a", headers=H("sup"), json={"capacity": 21}).status_code == 422
+
+
+def patch(env, id, capacity, tok="sup"):
+    return env.c.patch(f"/api/slots/{id}", headers=H(tok), json={"capacity": capacity})
+
+
+def test_change_seats_never_below_booked(env):
+    tslot(env, "a", booked=2, capacity=3)
+    r = patch(env, "a", 5)
+    assert r.status_code == 200 and r.json() == {"slotId": "a", "capacity": 5}
+    d = env.db.collection("slots").document("a").get().to_dict()
+    assert (d["capacity"], d["updatedBy"]) == (5, "u-sup") and d["updatedAt"]
+    assert patch(env, "a", 2, "mgr").status_code == 200
+    r = patch(env, "a", 1)
+    assert (r.status_code, r.json()["detail"]) == (409, "2 seats are booked; seats can't go below that.")
+    assert env.db.collection("slots").document("a").get().get("capacity") == 2
+
+
+def test_slot_changes_are_lab_scoped(env):
+    tslot(env, "x", lab="lab2")
+    assert patch(env, "x", 5).status_code == 403
+    assert env.c.delete("/api/slots/x", headers=H("sup")).status_code == 403
+    assert patch(env, "nope", 5).status_code == 404
+    assert env.c.delete("/api/slots/nope", headers=H("sup")).status_code == 404
+    assert env.db.collection("slots").document("x").get().get("capacity") == 2
+
+
+def test_remove_only_empty_slot(env):
+    tslot(env, "a")
+    tslot(env, "b")
+    aid = held(env)
+    r = env.c.delete("/api/slots/a", headers=H("sup"))
+    assert (r.status_code, r.json()["detail"]) == (409, "Move the bookings out first.")
+    assert mv(env, aid).status_code == 200
+    r = env.c.delete("/api/slots/a", headers=H("mgr"))
+    assert r.status_code == 200 and r.json() == {"slotId": "a"}
+    assert not env.db.collection("slots").document("a").get().exists
+    assert seats(env, "b") == 1

@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 from google.api_core.exceptions import AlreadyExists
 from google.cloud import firestore
 
@@ -109,6 +111,59 @@ def release_slot(db, slot_id, *, action_id) -> None:
     # The action records the release, so a second call cannot free someone else's seat.
     _release(db.transaction(), db.collection("slots").document(slot_id),
              db.collection("actions").document(action_id))
+
+
+class MoveRefused(ValueError):
+    """A move the booking rules refuse. code is the HTTP status for the portal; the text is shown to staff."""
+
+    def __init__(self, code, msg):
+        super().__init__(msg)
+        self.code, self.msg = code, msg
+
+
+_STUCK = "Only waiting or upcoming bookings can move."
+
+
+@firestore.transactional
+def _move(txn, act_ref, new_ref, lab_id, by, now):
+    act = act_ref.get(transaction=txn)
+    if not act.exists:
+        raise MoveRefused(404, "not found")
+    if act.get("labId") != lab_id:
+        raise MoveRefused(403, "forbidden")
+    d = act.to_dict()
+    if (d.get("type") not in _BOOKING or d.get("status") not in ("proposed", "approved", "executed")
+            or d.get("seatHeld") is not True or not d.get("slotId")):
+        raise MoveRefused(409, _STUCK)
+    old_ref = new_ref.parent.document(d["slotId"])
+    old = old_ref.get(transaction=txn)
+    if not old.exists or old.get("start") <= now:
+        raise MoveRefused(409, _STUCK)
+    if new_ref.id == old_ref.id:  # before "full": the booking itself may be what fills it
+        raise MoveRefused(409, "The booking is already in that slot.")
+    new = new_ref.get(transaction=txn)
+    if not new.exists:
+        raise MoveRefused(404, "not found")
+    s = new.to_dict()
+    if s.get("labId") != lab_id:
+        raise MoveRefused(403, "forbidden")
+    if s.get("type") != d["type"]:
+        raise MoveRefused(409, "That slot is for a different service.")
+    if s["start"] <= now:
+        raise MoveRefused(409, "That slot has passed.")
+    if s["booked"] >= s["capacity"]:
+        raise MoveRefused(409, "That slot is full.")
+    if old.get("booked") > 0:
+        txn.update(old_ref, {"booked": firestore.Increment(-1)})
+    txn.update(new_ref, {"booked": firestore.Increment(1)})
+    txn.update(act_ref, {"slotId": new_ref.id, "movedFrom": old_ref.id, "movedBy": by, "movedAt": _now(),
+                         "updatedAt": _now()})
+
+
+def move_slot(db, action_id, slot_id, *, lab_id, by, now=None) -> None:
+    """Move a held seat to another slot in one transaction. Status is unchanged; nothing tells the patient."""
+    _move(db.transaction(), db.collection("actions").document(action_id), db.collection("slots").document(slot_id),
+          lab_id, by, now or datetime.now(timezone.utc))
 
 
 @firestore.transactional
