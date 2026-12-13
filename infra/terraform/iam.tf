@@ -16,7 +16,7 @@ locals {
     "parser datastore.user", "parser aiplatform.user", "parser eventarc.eventReceiver",
     "call datastore.user", "call aiplatform.user",
     "action datastore.user", "action aiplatform.user",
-    "staff-ops datastore.viewer", "staff-ops aiplatform.user", "staff-ops bigquery.jobUser",
+    "staff-ops datastore.viewer", "staff-ops aiplatform.user", "staff-ops aiplatform.sessionUser", "staff-ops bigquery.jobUser",
     "build cloudbuild.builds.builder", # runs image builds for deploy.sh
     "invoker eventarc.eventReceiver",  # the Eventarc trigger's identity
   ]
