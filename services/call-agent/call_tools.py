@@ -3,6 +3,7 @@ Tools are closures over a CallContext, so the model never supplies an id for a c
 import datetime
 import functools
 import threading
+import time
 from dataclasses import dataclass, field
 from zoneinfo import ZoneInfo
 
@@ -39,10 +40,21 @@ NO = {"no", "nope", "nah", "don't", "dont", "refuse", "nahi", "nahin", "mat", "n
       "illai", "venda", "vendam", "இல்லை", "வேண்டாம்", "வேண்டா",
       "illa", "pattilla", "ഇല്ല", "വേണ്ട", "പറ്റില്ല"}
 MAX_UNHEARD = 2  # wrong years not in the caller's words that use no attempt; capped, so never a way round the limit
+# Gemini 3.x Live can call a tool before the caller's transcript reaches us: without a wait, a real yes came back
+# "unclear" and the agent asked again. Tools run on pool threads, so the wait never holds up the event loop.
+HEAR_WAIT_S = 1.5
 
 
 def _words(text: str) -> set[str]:
     return {w.strip(".,!?;:।\"'()-") for w in text.lower().split()}
+
+
+def _hears(ctx, said) -> bool:
+    """Whether said(ctx.heard) holds, waiting up to HEAR_WAIT_S for a late transcript."""
+    end = time.monotonic() + HEAR_WAIT_S
+    while not said(ctx.heard) and time.monotonic() < end:
+        time.sleep(0.05)
+    return bool(said(ctx.heard))
 
 
 @dataclass
@@ -115,12 +127,12 @@ def make_call_tools(ctx: CallContext, db) -> list[FunctionTool]:
             return _refuse(_ENDED, True)
         if ctx.consent is not None:
             return _refuse("Consent is already recorded.", True)
-        if not _words(ctx.heard) & (YES if given is True else NO):
+        if not _hears(ctx, lambda heard: _words(heard) & (YES if given is True else NO)):
             return {"status": "unclear", "guidance": "You did not hear a clear yes or no from the patient. Nothing "
                     "was recorded. Ask again, briefly, if it is okay to continue."}
         ctx.consent = given is True  # only a real True counts: "no", 1 or None are not consent
         if ctx.consent:
-            return {"status": "ok", "guidance": "Thank them and ask for their year of birth."}
+            return {"status": "ok", "guidance": "Consent recorded. If you have not asked yet, ask for their year of birth."}
         ctx.must_end = True
         escalate("consent_refused")
         return {"status": "ended", "guidance": "Thank them politely, say the lab will follow up, then call end_call."}
@@ -142,7 +154,7 @@ def make_call_tools(ctx: CallContext, db) -> list[FunctionTool]:
         if year_of_birth == ctx.patient["yearOfBirth"]:
             ctx.verified = True
             return {"status": "ok", "name": ctx.patient["name"], "guidance": "Identity confirmed. Greet them by name."}
-        if str(year_of_birth) not in ctx.heard and ctx.unheard < MAX_UNHEARD:
+        if ctx.unheard < MAX_UNHEARD and not _hears(ctx, lambda heard: str(year_of_birth) in heard):
             ctx.unheard += 1
             return {"status": "unclear", "guidance": "You did not hear that year from the patient. Ask them to say "
                     "their year of birth again."}
@@ -221,7 +233,7 @@ def make_call_tools(ctx: CallContext, db) -> list[FunctionTool]:
         if (r := need_identity()):
             return r
         create_action(db, call, ActionType.doctor_callback, created_by=ctx.created_by, reason=str(reason)[:MAX_REASON])
-        return {"status": "ok", "guidance": "Say the lab will arrange a doctor callback."}
+        return {"status": "ok", "guidance": "Callback requested. If you have not said so yet, say the lab will arrange it."}
 
     def escalate_to_human(reason: str) -> dict:
         """Hand over to staff. reason is asked_for_human, distress or emergency."""
@@ -232,7 +244,7 @@ def make_call_tools(ctx: CallContext, db) -> list[FunctionTool]:
         escalate(reason)
         if reason == "emergency":
             return {"status": "ok", "guidance": "Tell the patient to call 112 now. Staff will follow up."}
-        return {"status": "ok", "guidance": "Say a staff member will contact them soon."}
+        return {"status": "ok", "guidance": "Escalated. If you have not said so yet, say a staff member will contact them soon."}
 
     def set_preferred_language(lang: str) -> dict:
         """Switch the call language. lang is en-hi (English and Hindi), ta (Tamil) or ml (Malayalam, including Manglish)."""
@@ -241,7 +253,7 @@ def make_call_tools(ctx: CallContext, db) -> list[FunctionTool]:
         if lang not in LANGUAGES:
             return {"status": "retry", "guidance": f"lang must be one of {', '.join(LANGUAGES)}."}
         ctx.language = lang
-        return {"status": "ok", "guidance": "Switch to this language now."}
+        return {"status": "ok", "guidance": "Language saved. Keep speaking it; do not repeat what you already said."}
 
     def end_call(status: str) -> dict:
         """End the call. status is completed or failed."""

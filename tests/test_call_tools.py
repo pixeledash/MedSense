@@ -51,6 +51,11 @@ def world(db):
 SAID = "yes, no, 1950, 1900, 1901"
 
 
+@pytest.fixture(autouse=True)
+def no_hear_wait(monkeypatch):  # a transcript that is not there now never comes in these tests
+    monkeypatch.setattr(call_tools, "HEAR_WAIT_S", 0)
+
+
 def make(db, report=REPORT, consent=None, verified=False, heard=SAID, **kw):
     ctx = CallContext(call_id="c1", lab=LAB, patient=PATIENT, report=report, consent=consent, verified=verified,
                       heard=heard, **kw)
@@ -515,6 +520,21 @@ def test_a_year_not_said_uses_no_attempt_but_only_twice(world):
     c = make(world, consent=True, heard=" counter three please")
     assert [c.verify_identity(1950)["status"] for _ in range(3)] == ["unclear", "unclear", "retry"]
     assert c.ctx.attempts == 1
+
+
+@pytest.mark.parametrize("tool, arg, words", [("record_consent", True, " yes"), ("verify_identity", 1950, " 1950")])
+def test_a_transcript_arriving_after_the_tool_call_still_counts(world, monkeypatch, tool, arg, words):
+    monkeypatch.setattr(call_tools, "HEAR_WAIT_S", 2)
+    t = make(world, consent=True if tool == "verify_identity" else None, heard="")
+
+    def late():  # ADK delivers the caller's transcript while the tool already runs
+        time.sleep(0.2)
+        t.ctx.heard += words
+
+    with ThreadPoolExecutor(1) as pool:
+        pool.submit(late)
+        assert getattr(t, tool)(arg)["status"] == ("ok" if tool == "record_consent" else "retry")
+    assert t.ctx.unheard == 0
 
 
 def test_the_right_year_verifies_even_if_not_heard(world):

@@ -4,7 +4,7 @@ import { when } from './backend'
 import type { Backend, Doc, Session } from './backend'
 
 export type Live = { docs: Doc[] | null; failed: boolean }
-export type Tab = 'Today' | 'Reports' | 'Calls' | 'Approvals' | 'Escalations'
+export type Tab = 'Today' | 'Reports' | 'Calls' | 'Approvals' | 'Calendar' | 'Escalations'
 type Ctx = {
   backend: Backend; session: Session; announce: (m: string) => void; patients: Record<string, Doc>
   data: Record<string, Live>; focus: { tab: Tab; id: string } | null; goto: (tab: Tab, id: string) => void
@@ -104,12 +104,12 @@ export function useAction() {
 }
 
 /** A button that, when `ask` is set, first shows "<question> Confirm / Cancel". Focus moves to Confirm. */
-export function ConfirmButton({ label, name, ask, onConfirm, disabled, secondary }: {
-  label: string; name?: string; ask?: string; onConfirm: () => void; disabled?: boolean; secondary?: boolean
+export function ConfirmButton({ label, name, ask, onConfirm, disabled, secondary, link }: {
+  label: string; name?: string; ask?: string; onConfirm: () => void; disabled?: boolean; secondary?: boolean; link?: boolean
 }) {
   const [asking, setAsking] = useState(false)
   if (!asking) return (
-    <button className={secondary ? 'secondary' : undefined} disabled={disabled} aria-label={name}
+    <button className={link ? 'link' : secondary ? 'secondary' : undefined} disabled={disabled} aria-label={name}
       onClick={() => (ask ? setAsking(true) : onConfirm())}>{label}</button>
   )
   return (

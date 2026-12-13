@@ -1,10 +1,11 @@
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { App } from './App'
 import type { Backend, Doc } from './backend'
 import { ErrorBoundary, pct, reach } from './ui'
 import { stripPos } from './Reports'
+import { entryOf, lanes, offered } from './Calendar'
 
 afterEach(cleanup)
 
@@ -368,6 +369,238 @@ describe('portal', () => {
     const { b } = fake({ patients: [{ id: 'p1', name: 'Asha Rao', preferredLanguage: 'en-hi' }, { id: 'p3', name: 'Anjali Nair', preferredLanguage: 'ml' }] })
     const { container } = show(b)
     expect([...container.querySelectorAll('.mix div')].map((d) => [d.textContent, d.className])).toEqual([['English/Hindi 1', 'a'], ['Malayalam 1', 'c']])
+  })
+})
+
+describe('calendar', () => {
+  const today = (h: number) => { const d = new Date(); d.setHours(h, 0, 0, 0); return d.toISOString() }
+  const day = (n: number, h: number, m = 0) => { const d = new Date(); d.setDate(d.getDate() + n); d.setHours(h, m, 0, 0); return d }
+  const tmr = (h: number) => day(1, h).toISOString() // tomorrow's slots are always ahead, whenever the tests run
+  const nextDay = () => userEvent.click(screen.getByRole('button', { name: 'Next day' }))
+  // A slot block on the grid, by service and tomorrow's hour, in the test locale's time format.
+  const blk = (svc: string, h: number, rest = '') => screen.getByRole('button',
+    { name: new RegExp(`^${svc} slot, .*, ${day(1, h).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}, ${rest}`) })
+  const dayView = () => userEvent.click(screen.getByRole('button', { name: 'Day' })) // the week shown may not hold tomorrow
+
+  it('the day grid shows slots as blocks with their seats; a block opens its panel, where staff approve in place', async () => {
+    const { b } = fake({
+      patients: PATIENTS,
+      slots: [{ id: 's1', type: 'home_collection', start: tmr(10), capacity: 2, booked: 1 }],
+      actions: [
+        { id: 'a1', status: 'proposed', type: 'home_collection', patientId: 'p1', slotId: 's1', createdAt: today(0), callId: 'c2' },
+        { id: 'a2', status: 'approved', type: 'doctor_callback', patientId: 'p1', createdAt: new Date().toISOString() },
+        { id: 'a3', status: 'executed', type: 'mark_acknowledged', requiresApproval: false, patientId: 'p1', createdAt: new Date().toISOString() },
+      ],
+    })
+    show(b)
+    await tab('Calendar')
+    await dayView()
+    await userEvent.click(screen.getByRole('button', { name: '1 any time' })) // automatic housekeeping is not on the calendar
+    expect(screen.getByText('Approved, to do')).toBeTruthy()
+    expect(screen.queryByText('Mark acknowledged')).toBeNull()
+    await nextDay()
+    const block = blk('Home collection', 10, '1 of 2 seats free, 1 waiting approval$')
+    await userEvent.click(block)
+    expect(block.getAttribute('aria-expanded')).toBe('true')
+    expect(document.activeElement?.textContent).toMatch(/^Home collection, /) // focus moves to the panel heading
+    await userEvent.click(screen.getByRole('button', { name: 'Approve home collection for Asha Rao' }))
+    expect(b.request).not.toHaveBeenCalled()
+    await userEvent.click(screen.getByRole('button', { name: 'Confirm approve' }))
+    expect((b.request.mock.calls[0] as any)[0]).toBe('/api/actions/a1/decision')
+    expect(screen.getByRole('status').textContent).toMatch(/Approved/)
+    await userEvent.keyboard('{Escape}')
+    expect(screen.getByRole('region', { name: 'Offered to patients next' })).toBeTruthy()
+    expect(document.activeElement).toBe(block)
+  })
+
+  it('a calendar item opens its call', async () => {
+    const { b } = fake({
+      patients: PATIENTS, calls: [{ id: 'c1', status: 'completed', patientId: 'p1' }, { id: 'c2', status: 'completed', patientId: 'p1' }],
+      actions: [{ id: 'a1', status: 'approved', type: 'doctor_callback', patientId: 'p1', callId: 'c2', createdAt: new Date().toISOString() },
+        { id: 'a2', status: 'approved', type: 'complaint_ticket', patientId: 'p1', createdAt: new Date().toISOString() }],
+    })
+    show(b)
+    await tab('Calendar')
+    await dayView()
+    await userEvent.click(screen.getByRole('button', { name: '2 any time' }))
+    expect(screen.getAllByRole('button', { name: /^View call/ }).length).toBe(1) // no call, no link
+    await userEvent.click(screen.getByRole('button', { name: 'View call with Asha Rao' }))
+    const rows = within(screen.getByRole('navigation', { name: 'Calls' })).getAllByRole('button')
+    expect(rows.map((r) => r.getAttribute('aria-current'))).toEqual([null, 'true'])
+  })
+
+  it('lays out overlapping slots side by side, each drawn an hour long', () => {
+    const at = (id: string, h: number, m = 0) => ({ id, start: new Date(2026, 11, 14, h, m).toISOString() })
+    const got = lanes([at('c', 11, 30), at('a', 10), at('b', 10, 30), at('d', 14)]).map(({ s, lane, of }) => [s.id, lane, of])
+    expect(got).toEqual([['a', 0, 2], ['b', 1, 2], ['c', 0, 1], ['d', 0, 1]])
+  })
+
+  it('the month view names each day with its counts, and picking a day opens it', async () => {
+    const { b } = fake({ patients: PATIENTS, actions: [{ id: 'a1', status: 'proposed', type: 'doctor_callback', patientId: 'p1', createdAt: new Date().toISOString() }] })
+    show(b)
+    await tab('Calendar')
+    await userEvent.click(screen.getByRole('button', { name: 'Month' }))
+    const day = screen.getByRole('button', { name: /, 1 waiting approval$/ })
+    expect(day.getAttribute('aria-current')).toBe('date')
+    await userEvent.click(day)
+    expect(screen.getByRole('button', { name: 'Day' }).getAttribute('aria-pressed')).toBe('true')
+    expect(document.activeElement?.tagName).toBe('H2')
+  })
+
+  it('bookings sit at their slot, others on the day they came in; done means approved and past', () => {
+    const now = new Date(2026, 11, 12, 12, 0)
+    const slot = (h: number) => ({ id: 's', start: new Date(2026, 11, 12, h).toISOString() })
+    const a = (status: string, type = 'book_retest', made = new Date(2026, 11, 10, 9)) => ({ id: 'a', status, type, createdAt: made.toISOString() })
+    expect(entryOf(a('approved'), slot(10), now)).toMatchObject({ timed: true, state: 'done' })
+    expect(entryOf(a('executed'), slot(16), now)).toMatchObject({ timed: true, state: 'todo' })
+    expect(entryOf(a('proposed'), slot(10), now)!.state).toBe('waiting')
+    expect(entryOf(a('rejected'), slot(16), now)!.state).toBe('rejected')
+    expect(entryOf(a('approved', 'doctor_callback'), undefined, now)).toMatchObject({ timed: false, state: 'done' })
+    expect(entryOf(a('approved', 'doctor_callback', new Date(2026, 11, 12, 8)), undefined, now)!.state).toBe('todo')
+    expect(entryOf(a('approved'), undefined, now)!.timed).toBe(false) // slot gone: the day it came in
+    expect(entryOf({ id: 'x', status: 'approved', type: 'doctor_callback' }, undefined, now)).toBeNull()
+  })
+
+  it('offers what the call assistant offers: future, a seat free, this service, earliest first, at most 5', () => {
+    const now = new Date(2026, 11, 12, 12)
+    const s = (id: string, d: number, h: number, booked = 0, type = 'book_retest') =>
+      ({ id, type, start: new Date(2026, 11, d, h).toISOString(), capacity: 2, booked })
+    const list = [s('late', 20, 10), s('past', 12, 10), s('full', 14, 10, 2), s('other', 14, 11, 0, 'home_collection'),
+      s('a', 14, 16), s('b', 15, 10), s('c', 16, 10), s('d', 17, 10), s('e', 18, 10)]
+    expect(offered(list, 'book_retest', now).map((x) => x.id)).toEqual(['a', 'b', 'c', 'd', 'e'])
+  })
+
+  it('says when no slot of a service is free', async () => {
+    show(fake({ slots: [{ id: 's1', type: 'book_retest', start: tmr(10), capacity: 2, booked: 0 },
+      { id: 's2', type: 'home_collection', start: tmr(11), capacity: 1, booked: 1 }] }).b)
+    await tab('Calendar')
+    const panel = screen.getByRole('region', { name: 'Offered to patients next' })
+    expect(within(panel).getAllByRole('button').length).toBe(1)
+    expect(within(panel).getByText(/Patients will be offered a doctor callback instead/)).toBeTruthy()
+  })
+
+  it('moves a booking only to a free, future slot of the same service, and reminds staff to tell the patient', async () => {
+    const { b } = fake({
+      patients: PATIENTS,
+      slots: [
+        { id: 's1', type: 'book_retest', start: tmr(10), capacity: 1, booked: 1 },
+        { id: 's2', type: 'book_retest', start: tmr(14), capacity: 2, booked: 0 },
+        { id: 's3', type: 'book_retest', start: tmr(16), capacity: 1, booked: 1 },
+        { id: 's4', type: 'home_collection', start: tmr(11), capacity: 2, booked: 0 },
+        { id: 's5', type: 'book_retest', start: day(-1, 10).toISOString(), capacity: 2, booked: 0 },
+      ],
+      actions: [{ id: 'a1', status: 'executed', type: 'book_retest', patientId: 'p1', slotId: 's1', seatHeld: true, createdAt: today(0) }],
+    })
+    show(b)
+    await tab('Calendar')
+    await dayView()
+    await nextDay()
+    await userEvent.click(blk('Re-test', 10, 'full'))
+    await userEvent.click(screen.getByRole('button', { name: 'Move book retest for Asha Rao' }))
+    const pick = screen.getByRole('combobox', { name: 'New time' }) as HTMLSelectElement
+    expect([...pick.options].map((o) => o.value)).toEqual(['', 's2'])
+    expect(screen.getByRole('button', { name: 'Move booking' }).hasAttribute('disabled')).toBe(true)
+    await userEvent.selectOptions(pick, 's2')
+    await userEvent.click(screen.getByRole('button', { name: 'Move booking' }))
+    const [path, init] = b.request.mock.calls[0] as any
+    expect(path).toBe('/api/actions/a1/move')
+    expect(init.json).toEqual({ slotId: 's2' })
+    expect(screen.getByRole('status').textContent).toMatch(/Tell the patient the new time/)
+  })
+
+  it('drags a booking onto another slot: only a free, future slot of the same service takes it', async () => {
+    const { b } = fake({
+      patients: PATIENTS,
+      slots: [
+        { id: 's1', type: 'book_retest', start: tmr(10), capacity: 1, booked: 1 },
+        { id: 's2', type: 'book_retest', start: tmr(14), capacity: 2, booked: 0 },
+        { id: 's3', type: 'book_retest', start: tmr(16), capacity: 1, booked: 1 },
+      ],
+      actions: [{ id: 'a1', status: 'proposed', type: 'book_retest', patientId: 'p1', slotId: 's1', seatHeld: true, createdAt: today(0) }],
+    })
+    show(b)
+    await tab('Calendar')
+    await dayView()
+    await nextDay()
+    await userEvent.click(blk('Re-test', 10, 'full'))
+    const item = screen.getByText('Asha Rao').closest('li')!
+    expect(item.getAttribute('draggable')).toBe('true')
+    const dataTransfer = { setData: () => {}, effectAllowed: '', dropEffect: '' }
+    fireEvent.dragStart(item, { dataTransfer })
+    const full = blk('Re-test', 16, 'full')
+    const open = blk('Re-test', 14, '2 of 2 seats free')
+    expect(full.className).toMatch(/drop-no/)
+    expect(open.className).toMatch(/drop-ok/)
+    fireEvent.drop(full, { dataTransfer })
+    expect(b.request).not.toHaveBeenCalled()
+    fireEvent.dragStart(item, { dataTransfer })
+    fireEvent.drop(blk('Re-test', 14, '2 of 2 seats free'), { dataTransfer })
+    const [path, init] = b.request.mock.calls[0] as any
+    expect(path).toBe('/api/actions/a1/move')
+    expect(init.json).toEqual({ slotId: 's2' })
+    await waitFor(() => expect(screen.getByRole('status').textContent).toMatch(/Tell the patient the new time/)) // a drop is not awaited like a click
+  })
+
+  it('only supervisors and managers manage slots; seats never go below those booked; only empty slots can go', async () => {
+    const data = { slots: [{ id: 's1', type: 'book_retest', start: tmr(10), capacity: 2, booked: 1 },
+      { id: 's2', type: 'book_retest', start: tmr(14), capacity: 2, booked: 0 }] }
+    show(fake(data).b)
+    await tab('Calendar')
+    await dayView()
+    await nextDay()
+    await userEvent.click(blk('Re-test', 10))
+    expect(screen.queryByRole('button', { name: /^Change seats/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Add a slot' })).toBeNull()
+    cleanup()
+
+    const { b } = fake(data)
+    show(b, 'supervisor')
+    await tab('Calendar')
+    await dayView()
+    await nextDay()
+    await userEvent.click(blk('Re-test', 10))
+    expect(screen.queryByRole('button', { name: /^Remove the/ })).toBeNull() // s1 has a booking
+    await userEvent.click(blk('Re-test', 14))
+    await userEvent.click(screen.getByRole('button', { name: /^Remove the/ }))
+    await userEvent.click(screen.getByRole('button', { name: 'Confirm remove' }))
+    expect(b.request.mock.calls[0][0]).toBe('/api/slots/s2')
+    expect((b.request.mock.calls[0] as any)[1].method).toBe('DELETE')
+
+    await userEvent.click(blk('Re-test', 10))
+    await userEvent.click(screen.getByRole('button', { name: /^Change seats/ }))
+    const seats = screen.getByRole('spinbutton', { name: /^Seats for the Re-test slot/ })
+    fireEvent.change(seats, { target: { value: '0' } })
+    expect(screen.getByText("1 seat booked; seats can't go below that.")).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Save seats' }).hasAttribute('disabled')).toBe(true)
+    fireEvent.change(seats, { target: { value: '3' } })
+    await userEvent.click(screen.getByRole('button', { name: 'Save seats' }))
+    expect(b.request.mock.calls[1][0]).toBe('/api/slots/s1')
+    expect((b.request.mock.calls[1] as any)[1]).toEqual({ method: 'PATCH', json: { capacity: 3 } })
+  })
+
+  it('adds a slot from an empty time on the grid, and refuses a time already gone without calling the server', async () => {
+    const { b } = fake({ slots: [] })
+    show(b, 'manager')
+    await tab('Calendar')
+    await dayView()
+    const form = () => screen.getByRole('form', { name: 'Add a slot' })
+    await userEvent.click(screen.getByRole('button', { name: 'Add a slot' }))
+    fireEvent.change(within(form()).getByLabelText('Time'), { target: { value: '00:00' } })
+    await userEvent.click(screen.getByRole('button', { name: 'Add slot' }))
+    expect(screen.getByText(/Pick a time in the future/)).toBeTruthy()
+    expect(b.request).not.toHaveBeenCalled()
+    await userEvent.click(within(form()).getByRole('button', { name: 'Cancel' }))
+
+    await nextDay()
+    fireEvent.click(document.querySelector('.tg-body.can-add')!, { clientY: 60 * 0.5 + 5 }) // the grid starts at 9: half past
+    expect((within(form()).getByLabelText('Time') as HTMLInputElement).value).toBe('09:30')
+    expect((within(form()).getByLabelText('Day') as HTMLInputElement).value).toBe(day(1, 0).toLocaleDateString('en-CA'))
+    await userEvent.selectOptions(within(form()).getByLabelText('Service'), 'home_collection')
+    fireEvent.change(within(form()).getByLabelText('Seats'), { target: { value: '3' } })
+    await userEvent.click(screen.getByRole('button', { name: 'Add slot' }))
+    const [path, init] = b.request.mock.calls[0] as any
+    expect(path).toBe('/api/slots')
+    expect(init.json).toEqual({ start: day(1, 9, 30).toISOString(), type: 'home_collection', capacity: 3 })
   })
 })
 

@@ -4,9 +4,9 @@ import { call, when } from './backend'
 import type { Doc } from './backend'
 import { ConfirmButton, Err, Loading, ago, patientName, useAction, useApp, useCollection, useNow } from './ui'
 
-const BOOKING = ['book_retest', 'home_collection']
-const words = (s: unknown) => String(s).replace(/_/g, ' ')
-const TYPE_TEXT: Record<string, string> = {
+export const BOOKING = ['book_retest', 'home_collection']
+export const words = (s: unknown) => String(s).replace(/_/g, ' ')
+export const TYPE_TEXT: Record<string, string> = {
   book_retest: 'Book re-test', home_collection: 'Home collection', doctor_callback: 'Doctor callback',
   complaint_ticket: 'Complaint', update_language: 'Update language', mark_acknowledged: 'Mark acknowledged',
 }
@@ -20,16 +20,33 @@ const ICON: Record<string, ReactNode> = {
 }
 const slotWhen = (v: unknown) => when(v)?.toLocaleString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) ?? ''
 
-function Item({ a, slot, now }: { a: Doc; slot?: Doc; now: Date }) {
-  const { backend, patients, goto } = useApp()
+/** Approve and Reject, each behind its confirm step, then the decision. Used by Approvals and Calendar. */
+export function Decide({ a, onDone }: { a: Doc; onDone?: () => void }) {
+  const { backend, patients } = useApp()
   const { run, busy, error } = useAction()
   const [done, setDone] = useState('')
-  const who = patientName(patients, a.patientId)
-  const what = `${words(a.type)} for ${who}`
+  const what = `${words(a.type)} for ${patientName(patients, a.patientId)}`
   const decide = (decision: 'approved' | 'rejected') => run(
     () => call(backend, `/api/actions/${a.id}/decision`, { method: 'POST', json: { decision } }),
-    `${decision === 'approved' ? 'Approved' : 'Rejected'}: ${what}.`).then((ok) => ok && setDone(decision === 'approved' ? 'Approved' : 'Rejected'))
+    `${decision === 'approved' ? 'Approved' : 'Rejected'}: ${what}.`).then((ok) => { if (ok) { setDone(decision === 'approved' ? 'Approved' : 'Rejected'); onDone?.() } })
   const ask = (verb: string) => (a.type === 'mark_acknowledged' ? undefined : `${verb} ${what}?`)
+  return (
+    <>
+      {done ? <b className="decided">{done}<span aria-hidden="true"> ✓</span></b> : (
+        <span className="row">
+          <ConfirmButton label="Approve" name={`Approve ${what}`} ask={ask('Approve')} disabled={busy} onConfirm={() => decide('approved')} />
+          <ConfirmButton label="Reject" name={`Reject ${what}`} ask={ask('Reject')} disabled={busy} secondary onConfirm={() => decide('rejected')} />
+        </span>
+      )}
+      <Err>{error}</Err>
+    </>
+  )
+}
+
+function Item({ a, slot, now }: { a: Doc; slot?: Doc; now: Date }) {
+  const { patients, goto } = useApp()
+  const [done, setDone] = useState(false)
+  const who = patientName(patients, a.patientId)
   return (
     <tr role="row" className={done ? 'leaving' : undefined}>
       <th scope="row" role="rowheader"><span className="act"><svg viewBox="0 0 24 24" aria-hidden="true">{ICON[a.type]}</svg>{TYPE_TEXT[a.type] ?? words(a.type)}</span></th>
@@ -40,15 +57,7 @@ function Item({ a, slot, now }: { a: Doc; slot?: Doc; now: Date }) {
         {a.type === 'mark_acknowledged' && <div className="note">No confirm step for this one.</div>}
       </td>
       <td role="cell" className="m muted">{ago(a.createdAt, now)}</td>
-      <td role="cell" className="decide">
-        {done ? <b className="decided">{done}<span aria-hidden="true"> ✓</span></b> : (
-          <span className="row">
-            <ConfirmButton label="Approve" name={`Approve ${what}`} ask={ask('Approve')} disabled={busy} onConfirm={() => decide('approved')} />
-            <ConfirmButton label="Reject" name={`Reject ${what}`} ask={ask('Reject')} disabled={busy} secondary onConfirm={() => decide('rejected')} />
-          </span>
-        )}
-        <Err>{error}</Err>
-      </td>
+      <td role="cell" className="decide"><Decide a={a} onDone={() => setDone(true)} /></td>
     </tr>
   )
 }
